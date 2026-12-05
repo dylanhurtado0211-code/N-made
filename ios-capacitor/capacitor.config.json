@@ -1,0 +1,15 @@
+{
+  "appId": "com.misgastos.finanzas",
+  "appName": "Nómade",
+  "webDir": "..",
+  "bundledWebRuntime": false,
+  "ios": {
+    "contentInset": "automatic",
+    "backgroundColor": "#09090B",
+    "allowsLinkPreview": false
+  },
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "capacitor"
+  }
+}

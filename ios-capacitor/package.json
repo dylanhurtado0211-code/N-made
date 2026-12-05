@@ -1,0 +1,18 @@
+{
+  "name": "nomade-ios-capacitor",
+  "version": "1.6.0",
+  "private": true,
+  "description": "Empaquetador nativo iOS (Xcode) opcional para Nómade usando Capacitor",
+  "scripts": {
+    "ios:init": "npx cap add ios && npx cap sync ios",
+    "ios:sync": "npx cap sync ios",
+    "ios:open": "npx cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.1.2",
+    "@capacitor/ios": "^6.1.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2"
+  }
+}
