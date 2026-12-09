@@ -2134,3 +2134,214 @@ html, body {
   cursor: pointer;
 }
 
+/* ===== Portada de Entrada Cinematográfica (Front Splash + Telón Vertical) ===== */
+body.intro-active {
+  overflow: hidden;
+}
+
+body.intro-active .auth-gate,
+body.intro-active .app-shell {
+  transform: scale(0.975);
+  opacity: 0.4;
+}
+
+body.intro-revealed .auth-gate,
+body.intro-revealed .app-shell {
+  transform: scale(1);
+  opacity: 1;
+  transition: transform 0.72s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.6s ease;
+}
+
+.nomade-intro {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
+  background: radial-gradient(ellipse 85% 65% at 50% 0%, #17171c 0%, #09090b 72%);
+  color: #f4f4f5;
+  overflow: hidden;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  cursor: pointer;
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+}
+
+.nomade-intro-content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  max-width: 100%;
+  will-change: transform, opacity;
+}
+
+.nomade-intro-mono {
+  width: 68px;
+  height: 68px;
+  border-radius: 18px;
+  background: linear-gradient(155deg, #18181d 0%, #0d0d10 100%);
+  border: 1px solid rgba(244, 244, 245, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 22px;
+  opacity: 0;
+  transform: translateY(12px) scale(0.92);
+  animation: nomadeIntroFrameIn 0.65s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.nomade-intro-path {
+  stroke-dasharray: 240;
+  stroke-dashoffset: 240;
+  animation: nomadeIntroStroke 0.85s cubic-bezier(0.65, 0, 0.35, 1) 0.14s forwards;
+}
+
+.nomade-intro-wordmask {
+  overflow: hidden;
+  padding: 6px 0;
+  max-width: 100%;
+}
+
+.nomade-intro-wordmark {
+  font-size: clamp(44px, 11.5vw, 90px);
+  font-weight: 800;
+  line-height: 1.04;
+  letter-spacing: 0.28em;
+  padding-left: 0.28em;
+  color: #f4f4f5;
+  opacity: 0;
+  transform: translateY(105%);
+  animation: nomadeIntroWordReveal 0.78s cubic-bezier(0.16, 1, 0.3, 1) 0.26s forwards;
+}
+
+.nomade-intro-rule {
+  width: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(244, 244, 245, 0.42), transparent);
+  margin: 18px 0 13px;
+  animation: nomadeIntroRuleGrow 0.65s cubic-bezier(0.22, 1, 0.36, 1) 0.6s forwards;
+}
+
+.nomade-intro-tagline {
+  font-size: clamp(11px, 2.4vw, 13px);
+  font-weight: 500;
+  letter-spacing: 0.36em;
+  padding-left: 0.36em;
+  color: #8e8e98;
+  text-transform: uppercase;
+  opacity: 0;
+  transform: translateY(6px);
+  animation: nomadeIntroFadeUp 0.55s ease 0.74s forwards;
+}
+
+.nomade-intro-progress {
+  position: absolute;
+  bottom: calc(38px + env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  width: 132px;
+  height: 2px;
+  background: rgba(244, 244, 245, 0.12);
+  border-radius: 2px;
+  overflow: hidden;
+  opacity: 0;
+  animation: nomadeIntroFadeOnly 0.35s ease 0.58s forwards;
+}
+
+.nomade-intro-progress-bar {
+  width: 100%;
+  height: 100%;
+  background: #f4f4f5;
+  transform-origin: left center;
+  transform: scaleX(0);
+  animation: nomadeIntroBarFill 1.55s cubic-bezier(0.4, 0, 0.2, 1) 0.64s forwards;
+}
+
+.nomade-intro-hint {
+  position: absolute;
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  padding-left: 0.16em;
+  color: #6b6b76;
+  white-space: nowrap;
+  opacity: 0;
+  animation: nomadeIntroFadeOnly 0.4s ease 0.8s forwards;
+}
+
+/* Transición de salida: Telón Vertical (Curtain Lift) */
+.nomade-intro.intro-exiting {
+  pointer-events: none;
+  transition: transform 0.76s cubic-bezier(0.76, 0, 0.24, 1);
+  transform: translate3d(0, -102%, 0);
+}
+
+.nomade-intro.intro-exiting .nomade-intro-content {
+  transition: transform 0.42s cubic-bezier(0.4, 0, 1, 1), opacity 0.34s ease;
+  transform: translate3d(0, -26px, 0);
+  opacity: 0;
+}
+
+.nomade-intro.intro-exiting .nomade-intro-progress,
+.nomade-intro.intro-exiting .nomade-intro-hint {
+  opacity: 0 !important;
+  transition: opacity 0.2s ease;
+}
+
+@keyframes nomadeIntroFrameIn {
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes nomadeIntroStroke {
+  to { stroke-dashoffset: 0; }
+}
+@keyframes nomadeIntroWordReveal {
+  0% { opacity: 0; transform: translateY(105%); letter-spacing: 0.32em; padding-left: 0.32em; }
+  100% { opacity: 1; transform: translateY(0); letter-spacing: 0.22em; padding-left: 0.22em; }
+}
+@keyframes nomadeIntroRuleGrow {
+  to { width: 156px; }
+}
+@keyframes nomadeIntroFadeUp {
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes nomadeIntroFadeOnly {
+  to { opacity: 1; }
+}
+@keyframes nomadeIntroBarFill {
+  to { transform: scaleX(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nomade-intro-mono,
+  .nomade-intro-path,
+  .nomade-intro-wordmark,
+  .nomade-intro-rule,
+  .nomade-intro-tagline,
+  .nomade-intro-progress,
+  .nomade-intro-progress-bar,
+  .nomade-intro-hint {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+    stroke-dashoffset: 0 !important;
+  }
+  .nomade-intro-rule { width: 156px; }
+  .nomade-intro-wordmark { letter-spacing: 0.22em; padding-left: 0.22em; }
+  .nomade-intro.intro-exiting {
+    transition: opacity 0.3s ease;
+    transform: none;
+    opacity: 0;
+  }
+}
+
+

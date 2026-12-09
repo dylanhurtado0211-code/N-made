@@ -20,6 +20,27 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <!-- Portada de Entrada Cinematográfica (Telón Vertical) -->
+  <div id="nomade-intro" class="nomade-intro" role="dialog" aria-label="Bienvenida a Nómade" aria-modal="true">
+    <div class="nomade-intro-content">
+      <div class="nomade-intro-mono" aria-hidden="true">
+        <svg width="38" height="38" viewBox="0 0 120 120">
+          <path class="nomade-intro-path" d="M24 88 L44 40 C48 30 58 30 62 40 L72 74 C76 84 86 84 90 74 L100 32" fill="none" stroke="#F4F4F5" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="nomade-intro-wordmask">
+        <div class="nomade-intro-wordmark">NÓMADE</div>
+      </div>
+      <div class="nomade-intro-rule" aria-hidden="true"></div>
+      <div class="nomade-intro-tagline">FINANZAS PERSONALES</div>
+    </div>
+    <div class="nomade-intro-progress" aria-hidden="true">
+      <div class="nomade-intro-progress-bar"></div>
+    </div>
+    <div class="nomade-intro-hint">TOCA PARA CONTINUAR</div>
+  </div>
+  <script src="intro.js"></script>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <div id="auth-gate" class="auth-gate" aria-live="polite"></div>
 

@@ -138,6 +138,9 @@
 
   // Callback nativo desde Chrome Custom Tab en Android (com.misgastos.finanzas://auth-callback#access_token=...)
   window.__onNativeOAuthCallback = async function (callbackUrl) {
+    if (typeof window.__dismissNomadeIntroImmediate === "function") {
+      window.__dismissNomadeIntroImmediate();
+    }
     try {
       if (!window.NomadeCloud) return;
       const sess = await window.NomadeCloud.handleOAuthCallback(callbackUrl);

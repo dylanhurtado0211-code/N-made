@@ -3123,6 +3123,9 @@
     renderAll();
     const pending = D.NativeBridge.consumePendingIntentPayload();
     if (pending) {
+      if ((pending.oauthCallback || pending.shortcut || pending.shared) && typeof window.__dismissNomadeIntroImmediate === "function") {
+        window.__dismissNomadeIntroImmediate();
+      }
       if (pending.oauthCallback && typeof window.__onNativeOAuthCallback === "function") {
         window.__onNativeOAuthCallback(pending.oauthCallback);
       }
