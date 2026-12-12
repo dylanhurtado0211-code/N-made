@@ -1,6 +1,6 @@
 /* ============================================================================
- * NÓMADE v2.0.0 — Motor Multiusuario (Supabase Auth + Gmail OAuth)
- * Sincronización Registro por Registro (12 tablas + profiles + subscriptions)
+ * NÓMADE v2.2.1 — Motor Automático Multidispositivo (Web · Android APK · iPhone)
+ * Cola explícita por registro (cero pérdida) + Pull paralelo + 401 auto-refresh
  * Aislamiento por user_id + Monetización lista (inactiva) + Ley 1581 / AES-256
  * ============================================================================ */
 (function () {
@@ -8,15 +8,23 @@
   const SNAP_PREFIX = "nomade_sync_snap_v2_";
   const CURSOR_PREFIX = "nomade_sync_cursor_v2_";
   const PENDING_PREFIX = "nomade_sync_pending_v2_";
+  const DIRTY_PREFIX = "nomade_dirty_v3_";
   const SUB_PREFIX = "nomade_sub_v2_";
   const IOS_DISMISS_KEY = "nomade_ios_install_dismissed_v1";
 
   let pushTimer = null;
+  let livePollTimer = null;
   let isSyncing = false;
+  let queuedSync = null;
+  let lastResumeSyncAt = 0;
+  let refreshInFlight = null;
+  let lastErrorToastAt = 0;
   let syncState = {
     status: "local", // local | connected | syncing | synced | offline | error
     message: "Modo local",
-    lastSyncAt: null
+    lastSyncAt: null,
+    lastPulled: 0,
+    lastPushed: 0
   };
 
   function getCfg() {
@@ -26,7 +34,7 @@
     const anonKey = String(sb.anonKey || "").trim();
     const billing = c.billing || { enabled: false, enforceLimits: false, provider: "none", plans: {} };
     return {
-      appVersion: c.appVersion || "2.0.0",
+      appVersion: c.appVersion || "2.2.1",
       privacyVersion: c.privacyVersion || "2026-12-05",
       termsVersion: c.termsVersion || "2026-12-05",
       androidOAuthRedirect: c.androidOAuthRedirect || "com.misgastos.finanzas://auth-callback",
@@ -61,6 +69,16 @@
     if (/iPhone|iPad|iPod/i.test(ua)) return window.navigator.standalone ? "iPhone PWA" : "Safari iOS";
     if (/Android/i.test(ua)) return "Web Móvil Android";
     return "Web Escritorio";
+  }
+
+  function notifySyncToast(msg, isError) {
+    if (typeof window.__nomadeShowSyncToast !== "function" || !msg) return;
+    if (isError) {
+      const now = Date.now();
+      if (now - lastErrorToastAt < 12000) return;
+      lastErrorToastAt = now;
+    }
+    window.__nomadeShowSyncToast(msg);
   }
 
   // ===== Sesión Multiusuario =====
@@ -131,9 +149,35 @@
     }
     if (!res.ok) {
       const msg = data?.msg || data?.error_description || data?.message || data?.error || `Error HTTP ${res.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.code = data?.code || "";
+      throw err;
     }
     return data;
+  }
+
+  async function forceRefreshSession() {
+    if (refreshInFlight) return refreshInFlight;
+    const sess = getSession();
+    if (!sess || !sess.refresh_token) return null;
+    refreshInFlight = (async () => {
+      try {
+        const refreshed = await sbFetch("/auth/v1/token?grant_type=refresh_token", {
+          method: "POST",
+          body: JSON.stringify({ refresh_token: sess.refresh_token })
+        });
+        if (refreshed && refreshed.access_token) {
+          return saveSession(refreshed);
+        }
+        return null;
+      } catch (_) {
+        return null;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+    return refreshInFlight;
   }
 
   async function ensureFreshSession() {
@@ -141,15 +185,41 @@
     if (!sess) return null;
     const nowSec = Math.floor(Date.now() / 1000);
     if (sess.expires_at && sess.expires_at - nowSec > 90) return sess;
-    if (!sess.refresh_token) return sess;
+    const refreshed = await forceRefreshSession();
+    return refreshed || sess;
+  }
+
+  // Petición autenticada con reintento automático único si el JWT expiró (HTTP 401)
+  async function authFetch(path, options) {
+    let sess = await ensureFreshSession();
+    if (!sess) {
+      const err = new Error("Inicia sesión para sincronizar tus datos.");
+      err.status = 401;
+      throw err;
+    }
+    const runWith = (token) => sbFetch(path, {
+      ...options,
+      headers: {
+        ...(options && options.headers ? options.headers : {}),
+        Authorization: `Bearer ${token}`
+      }
+    });
+
     try {
-      const refreshed = await sbFetch("/auth/v1/token?grant_type=refresh_token", {
-        method: "POST",
-        body: JSON.stringify({ refresh_token: sess.refresh_token })
-      });
-      if (refreshed && refreshed.access_token) return saveSession(refreshed);
-    } catch (_) {}
-    return sess;
+      return await runWith(sess.access_token);
+    } catch (err) {
+      if (err && (err.status === 401 || String(err.message || "").toLowerCase().includes("jwt"))) {
+        const refreshed = await forceRefreshSession();
+        if (refreshed && refreshed.access_token) {
+          return await runWith(refreshed.access_token);
+        }
+        const expErr = new Error("Tu sesión expiró. Toca Mi Cuenta → Cerrar sesión y vuelve a entrar con Google para sincronizar (tus datos locales están a salvo).");
+        expErr.status = 401;
+        expErr.sessionExpired = true;
+        throw expErr;
+      }
+      throw err;
+    }
   }
 
   // ===== Autenticación Comercial (Correo/Contraseña + Google OAuth + Recuperación) =====
@@ -285,6 +355,7 @@
           k.startsWith(SNAP_PREFIX) ||
           k.startsWith(CURSOR_PREFIX) ||
           k.startsWith(PENDING_PREFIX) ||
+          k.startsWith(DIRTY_PREFIX) ||
           k.startsWith(SUB_PREFIX)
         ) {
           toRemove.push(k);
@@ -314,11 +385,8 @@
   }
 
   async function deleteAccountPermanently() {
-    const sess = await ensureFreshSession();
-    if (!sess) throw new Error("Debes iniciar sesión para eliminar tu cuenta.");
-    await sbFetch("/rest/v1/rpc/delete_my_account", {
+    await authFetch("/rest/v1/rpc/delete_my_account", {
       method: "POST",
-      headers: { Authorization: `Bearer ${sess.access_token}` },
       body: JSON.stringify({})
     });
     if (pushTimer) clearTimeout(pushTimer);
@@ -679,255 +747,591 @@
     }
   ];
 
-  function loadSnap(uid) {
-    try {
-      return JSON.parse(localStorage.getItem(SNAP_PREFIX + uid) || "{}") || {};
-    } catch (_) {
-      return {};
-    }
+  // ===== Cola Explícita de Cambios Locales por Registro (Cero Pérdida / Sin Falsos Borrados) =====
+  function emptyDirtyQueue() {
+    return { upserts: {}, deletes: {}, profileDirtyAt: "" };
   }
 
-  function saveSnap(uid, snap) {
+  function loadDirtyQueue(uid) {
+    if (!uid) return emptyDirtyQueue();
     try {
-      localStorage.setItem(SNAP_PREFIX + uid, JSON.stringify(snap));
+      const parsed = JSON.parse(localStorage.getItem(DIRTY_PREFIX + uid) || "null");
+      if (parsed && typeof parsed === "object") {
+        const legacyProfile = parsed.profileDirty === true ? "legacy" : "";
+        return {
+          upserts: parsed.upserts && typeof parsed.upserts === "object" ? parsed.upserts : {},
+          deletes: parsed.deletes && typeof parsed.deletes === "object" ? parsed.deletes : {},
+          profileDirtyAt: String(parsed.profileDirtyAt || legacyProfile || "")
+        };
+      }
+    } catch (_) {}
+    return emptyDirtyQueue();
+  }
+
+  function saveDirtyQueue(uid, q) {
+    if (!uid) return;
+    try {
+      localStorage.setItem(DIRTY_PREFIX + uid, JSON.stringify(q));
+      const count = countDirtyItems(q);
+      if (count > 0 || q.profileDirtyAt) {
+        localStorage.setItem(PENDING_PREFIX + uid, String(count || 1));
+      } else {
+        localStorage.removeItem(PENDING_PREFIX + uid);
+      }
     } catch (_) {}
   }
 
-  function buildSnapFromDb(dbObj) {
-    const snap = {};
-    TABLE_DEFS.forEach(({ table, dbKey }) => {
-      const map = {};
-      const list = Array.isArray(dbObj[dbKey]) ? dbObj[dbKey] : [];
-      list.forEach((item) => {
-        if (item && item.id != null) map[String(item.id)] = JSON.stringify(item);
-      });
-      snap[table] = map;
-    });
-    return snap;
+  function countDirtyItems(q) {
+    if (!q) return 0;
+    let total = 0;
+    Object.values(q.upserts || {}).forEach((m) => { total += Object.keys(m || {}).length; });
+    Object.values(q.deletes || {}).forEach((m) => { total += Object.keys(m || {}).length; });
+    return total;
   }
 
-  async function pushRecordDiffs(dbObj) {
+  function getPendingCount() {
+    const uid = getActiveUserId();
+    if (!uid) return 0;
+    const q = loadDirtyQueue(uid);
+    return countDirtyItems(q) + (q.profileDirtyAt ? 1 : 0);
+  }
+
+  function clearSentDirtyTable(uid, table, sentUpMap, sentDelMap) {
+    const latest = loadDirtyQueue(uid);
+    const up = latest.upserts[table];
+    if (up && sentUpMap) {
+      Object.entries(sentUpMap).forEach(([idStr, ts]) => {
+        if (up[idStr] === ts) delete up[idStr];
+      });
+      if (Object.keys(up).length === 0) delete latest.upserts[table];
+    }
+    const del = latest.deletes[table];
+    if (del && sentDelMap) {
+      Object.entries(sentDelMap).forEach(([idStr, delTs]) => {
+        if (del[idStr] && del[idStr].deletedAt === delTs) delete del[idStr];
+      });
+      if (Object.keys(del).length === 0) delete latest.deletes[table];
+    }
+    saveDirtyQueue(uid, latest);
+  }
+
+  function clearSentProfileDirty(uid, sentAt) {
+    const latest = loadDirtyQueue(uid);
+    if (latest.profileDirtyAt === sentAt) {
+      latest.profileDirtyAt = "";
+      saveDirtyQueue(uid, latest);
+    }
+  }
+
+  function recordLocalMutations(prevDb, nextDb, markAllDirty) {
+    const uid = getActiveUserId();
+    if (!uid || !nextDb || typeof nextDb !== "object") return;
+    const q = loadDirtyQueue(uid);
+    const nowIso = new Date().toISOString();
+
+    for (const def of TABLE_DEFS) {
+      const prevList = Array.isArray(prevDb && prevDb[def.dbKey]) ? prevDb[def.dbKey] : [];
+      const nextList = Array.isArray(nextDb[def.dbKey]) ? nextDb[def.dbKey] : [];
+      const prevMap = new Map();
+      const nextMap = new Map();
+
+      prevList.forEach((it) => { if (it && it.id != null) prevMap.set(String(it.id), it); });
+      nextList.forEach((it) => { if (it && it.id != null) nextMap.set(String(it.id), it); });
+
+      if (!q.upserts[def.table]) q.upserts[def.table] = {};
+      if (!q.deletes[def.table]) q.deletes[def.table] = {};
+
+      nextMap.forEach((item, idStr) => {
+        const prevItem = prevMap.get(idStr);
+        const prevNorm = prevItem ? def.fromRow(def.toRow(prevItem, uid, "")) : null;
+        const nextNorm = def.fromRow(def.toRow(item, uid, ""));
+        if (markAllDirty || !prevNorm || JSON.stringify(prevNorm) !== JSON.stringify(nextNorm)) {
+          q.upserts[def.table][idStr] = nowIso;
+          delete q.deletes[def.table][idStr];
+        }
+      });
+
+      prevMap.forEach((prevItem, idStr) => {
+        if (!nextMap.has(idStr)) {
+          q.deletes[def.table][idStr] = { deletedAt: nowIso, item: prevItem };
+          delete q.upserts[def.table][idStr];
+        }
+      });
+
+      if (Object.keys(q.upserts[def.table]).length === 0) delete q.upserts[def.table];
+      if (Object.keys(q.deletes[def.table]).length === 0) delete q.deletes[def.table];
+    }
+
+    const buildProfileSig = (obj) => JSON.stringify({
+      currency: obj?.settings?.currency,
+      theme: obj?.settings?.theme,
+      autoCapturePrefs: packExtendedMeta(obj),
+      readNotificationIds: obj?.readNotificationIds
+    });
+    if (markAllDirty || buildProfileSig(prevDb) !== buildProfileSig(nextDb)) {
+      q.profileDirtyAt = nowIso;
+    }
+
+    saveDirtyQueue(uid, q);
+  }
+
+  function packExtendedMeta(dbObj) {
+    const rawPrefs = (dbObj && dbObj.settings && dbObj.settings.autoCapturePrefs) || {};
+    const basePrefs = {
+      enabled: rawPrefs.enabled !== false,
+      googleWallet: rawPrefs.googleWallet !== false,
+      banks: rawPrefs.banks !== false,
+      dedup120s: rawPrefs.dedup120s !== false,
+      detectOtherBanks: Boolean(rawPrefs.detectOtherBanks)
+    };
+    const cardExtras = {};
+    (Array.isArray(dbObj?.creditCards) ? dbObj.creditCards : []).forEach((c) => {
+      const lim = Number(c.creditLimit || 0);
+      const fee = Number(c.handlingFee || 0);
+      if (c && c.id != null && (lim > 0 || fee > 0)) {
+        cardExtras[String(c.id)] = { creditLimit: lim, handlingFee: fee };
+      }
+    });
+    const expenseInstallments = {};
+    (Array.isArray(dbObj?.expenses) ? dbObj.expenses : []).forEach((e) => {
+      const inst = Math.max(1, parseInt(e?.installments || 1, 10) || 1);
+      if (e && e.id != null && inst > 1) {
+        expenseInstallments[String(e.id)] = inst;
+      }
+    });
+    const recurringItems = Array.isArray(dbObj?.recurringItems) ? dbObj.recurringItems : [];
+    const uiPrefs = {
+      enableCardAlerts: dbObj?.settings?.enableCardAlerts !== false,
+      enableFinancialTips: dbObj?.settings?.enableFinancialTips !== false
+    };
+    return {
+      ...basePrefs,
+      __nomadeMeta: {
+        v: 1,
+        recurringItems,
+        cardExtras,
+        expenseInstallments,
+        uiPrefs
+      }
+    };
+  }
+
+  async function pushDirtyMutations(dbObj, opts) {
     const sess = await ensureFreshSession();
     if (!sess) return { pushedCount: 0, deletedCount: 0 };
     const uid = sess.user.id;
-    const prevSnap = loadSnap(uid);
-    const nextSnap = {};
+    const q = loadDirtyQueue(uid);
+    const keepalive = Boolean(opts && opts.keepalive);
+    const seedIfEmpty = Boolean(opts && opts.seedInitialCategories);
     const nowIso = new Date().toISOString();
     let pushedCount = 0;
     let deletedCount = 0;
 
-    for (const def of TABLE_DEFS) {
-      const prevMap = prevSnap[def.table] || {};
-      const curList = Array.isArray(dbObj[def.dbKey]) ? dbObj[def.dbKey] : [];
-      const curMap = {};
-      const upserts = [];
+    const tasks = [];
 
-      curList.forEach((item) => {
-        if (!item || item.id == null) return;
-        const idStr = String(item.id);
-        const sig = JSON.stringify(item);
-        curMap[idStr] = sig;
-        if (prevMap[idStr] !== sig) {
-          upserts.push(def.toRow(item, uid, nowIso));
+    for (const def of TABLE_DEFS) {
+      const dirtyUp = { ...(q.upserts[def.table] || {}) };
+      const dirtyDel = { ...(q.deletes[def.table] || {}) };
+      const upIds = Object.keys(dirtyUp);
+      const delIds = Object.keys(dirtyDel);
+      if (upIds.length === 0 && delIds.length === 0 && !(seedIfEmpty && def.table === "categories")) {
+        continue;
+      }
+
+      const curMap = new Map();
+      (Array.isArray(dbObj[def.dbKey]) ? dbObj[def.dbKey] : []).forEach((it) => {
+        if (it && it.id != null) curMap.set(String(it.id), it);
+      });
+
+      const batch = [];
+      const seen = new Set();
+      const sentUpMap = {};
+      const sentDelMap = {};
+
+      if (seedIfEmpty && def.table === "categories" && upIds.length === 0) {
+        curMap.forEach((item, idStr) => {
+          seen.add(idStr);
+          batch.push(def.toRow(item, uid, nowIso));
+        });
+      } else {
+        upIds.forEach((idStr) => {
+          sentUpMap[idStr] = dirtyUp[idStr];
+          const item = curMap.get(idStr);
+          if (item && !seen.has(idStr)) {
+            seen.add(idStr);
+            batch.push(def.toRow(item, uid, nowIso));
+          }
+        });
+      }
+
+      let tableDelCount = 0;
+      delIds.forEach((idStr) => {
+        const entry = dirtyDel[idStr];
+        if (!entry) return;
+        sentDelMap[idStr] = entry.deletedAt;
+        if (seen.has(idStr)) return;
+        if (entry.item) {
+          seen.add(idStr);
+          const row = def.toRow(entry.item, uid, nowIso);
+          row.deleted_at = entry.deletedAt || nowIso;
+          batch.push(row);
+          tableDelCount++;
         }
       });
 
-      // Tombstones for records deleted locally since last sync
-      const deletedIds = Object.keys(prevMap).filter((idStr) => !(idStr in curMap));
-      deletedIds.forEach((idStr) => {
-        try {
-          const oldItem = JSON.parse(prevMap[idStr]);
-          const row = def.toRow(oldItem, uid, nowIso);
-          row.deleted_at = nowIso;
-          upserts.push(row);
-          deletedCount++;
-        } catch (_) {}
-      });
-
-      if (upserts.length > 0) {
-        await sbFetch(`/rest/v1/${def.table}?on_conflict=user_id,id`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${sess.access_token}`,
-            Prefer: "resolution=merge-duplicates,return=minimal"
-          },
-          body: JSON.stringify(upserts)
-        });
-        pushedCount += upserts.length - deletedIds.length;
+      if (batch.length === 0) {
+        clearSentDirtyTable(uid, def.table, sentUpMap, sentDelMap);
+        continue;
       }
-      nextSnap[def.table] = curMap;
+
+      tasks.push(
+        authFetch(`/rest/v1/${def.table}?on_conflict=user_id,id`, {
+          method: "POST",
+          keepalive,
+          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify(batch)
+        }).then(() => {
+          pushedCount += batch.length - tableDelCount;
+          deletedCount += tableDelCount;
+          clearSentDirtyTable(uid, def.table, sentUpMap, sentDelMap);
+        })
+      );
     }
 
-    // Sync profile settings (currency, theme, next_id, prefs)
-    await sbFetch(`/rest/v1/profiles?on_conflict=user_id`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${sess.access_token}`,
-        Prefer: "resolution=merge-duplicates,return=minimal"
-      },
-      body: JSON.stringify({
-        user_id: uid,
-        email: sess.user.email,
-        full_name: sess.user.fullName || "",
-        currency: dbObj.settings?.currency || "COP",
-        theme: dbObj.settings?.theme || "dark",
-        auto_capture_prefs: dbObj.settings?.autoCapturePrefs || { enabled: true, googleWallet: true, banks: true, dedup120s: true },
-        read_notification_ids: dbObj.readNotificationIds || [],
-        next_id: Number(dbObj.nextId || 500),
-        updated_at: nowIso
-      })
-    });
+    if (q.profileDirtyAt || seedIfEmpty) {
+      const sentProfileAt = q.profileDirtyAt;
+      tasks.push(
+        authFetch(`/rest/v1/profiles?on_conflict=user_id`, {
+          method: "POST",
+          keepalive,
+          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify({
+            user_id: uid,
+            email: sess.user.email,
+            full_name: sess.user.fullName || "",
+            currency: dbObj.settings?.currency || "COP",
+            theme: dbObj.settings?.theme || "dark",
+            auto_capture_prefs: packExtendedMeta(dbObj),
+            read_notification_ids: dbObj.readNotificationIds || [],
+            next_id: Number(dbObj.nextId || 500),
+            updated_at: nowIso
+          })
+        }).then(() => {
+          if (sentProfileAt) clearSentProfileDirty(uid, sentProfileAt);
+        })
+      );
+    }
 
-    saveSnap(uid, nextSnap);
-    localStorage.removeItem(PENDING_PREFIX + uid);
+    if (tasks.length > 0) {
+      const settled = await Promise.allSettled(tasks);
+      const firstRejected = settled.find((r) => r.status === "rejected");
+      if (firstRejected) throw firstRejected.reason;
+    }
+
     return { pushedCount, deletedCount, syncedAt: nowIso };
   }
 
-  async function pullRecordDeltas(dbObj, forceFull) {
+  // Descarga paralela completa de las 12 tablas + perfil + suscripción (inmune a desfase de relojes y sin race conditions)
+  async function pullFromCloud(fallbackDbObj) {
     const sess = await ensureFreshSession();
-    if (!sess) return { changed: false, pulledCount: 0 };
+    if (!sess) return { changed: false, pulledChanges: 0, totalRemoteRows: 0, orphanedCount: 0 };
     const uid = sess.user.id;
-    const cursorKey = CURSOR_PREFIX + uid;
-    const cursor = forceFull ? "" : (localStorage.getItem(cursorKey) || "");
-    const headers = { Authorization: `Bearer ${sess.access_token}` };
+
+    // 1. Descargar primero toda la nube en paralelo (antes de clonar el estado local vivo)
+    const [subRes, profRes, ...tableResults] = await Promise.all([
+      authFetch(`/rest/v1/subscriptions?user_id=eq.${encodeURIComponent(uid)}&select=plan,status,billing_provider,current_period_end`, { method: "GET" }).catch(() => null),
+      authFetch(`/rest/v1/profiles?user_id=eq.${encodeURIComponent(uid)}&select=*`, { method: "GET" }).catch(() => null),
+      ...TABLE_DEFS.map((def) =>
+        authFetch(`/rest/v1/${def.table}?user_id=eq.${encodeURIComponent(uid)}&order=id.asc`, { method: "GET" })
+      )
+    ]);
+
+    if (Array.isArray(subRes) && subRes[0]) {
+      saveSubscriptionCache(subRes[0]);
+    }
+
+    // 2. Mezcla 100% síncrona sobre la base viva actual + cola dirty vigente (cero pérdida si el usuario editó en paralelo)
+    const liveDb = (typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : null) || fallbackDbObj;
+    const nextDb = JSON.parse(JSON.stringify(liveDb));
+    const dirty = loadDirtyQueue(uid);
 
     let changed = false;
-    let pulledCount = 0;
-    let maxUpdatedAt = cursor;
-    const nextDb = JSON.parse(JSON.stringify(dbObj));
+    let pulledChanges = 0;
+    let totalRemoteRows = 0;
+    let orphanedCount = 0;
+    let maxUpdatedAt = "";
+    const orphanNow = new Date().toISOString();
 
-    // 1. Read subscription status (server-controlled)
-    try {
-      const subRows = await sbFetch(`/rest/v1/subscriptions?user_id=eq.${encodeURIComponent(uid)}&select=plan,status,billing_provider,current_period_end`, {
-        method: "GET",
-        headers
-      });
-      if (Array.isArray(subRows) && subRows[0]) {
-        saveSubscriptionCache(subRows[0]);
+    const hasAnyLocalUserData =
+      (Array.isArray(nextDb.expenses) && nextDb.expenses.length > 0) ||
+      (Array.isArray(nextDb.budgets) && nextDb.budgets.length > 0) ||
+      (Array.isArray(nextDb.creditCards) && nextDb.creditCards.length > 0) ||
+      (Array.isArray(nextDb.incomeEntries) && nextDb.incomeEntries.length > 0) ||
+      (Array.isArray(nextDb.debts) && nextDb.debts.length > 0) ||
+      (Array.isArray(nextDb.savingsAccounts) && nextDb.savingsAccounts.length > 0);
+
+    let remoteMeta = null;
+    if (Array.isArray(profRes) && profRes[0] && !dirty.profileDirtyAt) {
+      const p = profRes[0];
+      if (!nextDb.settings) nextDb.settings = {};
+      if (p.currency && nextDb.settings.currency !== p.currency) { nextDb.settings.currency = p.currency; changed = true; }
+      if (p.theme && nextDb.settings.theme !== p.theme) { nextDb.settings.theme = p.theme; changed = true; }
+      if (p.auto_capture_prefs && typeof p.auto_capture_prefs === "object") {
+        const { __nomadeMeta, ...cleanPrefs } = p.auto_capture_prefs;
+        if (__nomadeMeta && typeof __nomadeMeta === "object") {
+          remoteMeta = __nomadeMeta;
+          if (Array.isArray(__nomadeMeta.recurringItems) && JSON.stringify(nextDb.recurringItems || []) !== JSON.stringify(__nomadeMeta.recurringItems)) {
+            nextDb.recurringItems = __nomadeMeta.recurringItems;
+            changed = true;
+            pulledChanges++;
+          }
+          if (__nomadeMeta.uiPrefs && typeof __nomadeMeta.uiPrefs === "object") {
+            const nextCardAl = __nomadeMeta.uiPrefs.enableCardAlerts !== false;
+            const nextTips = __nomadeMeta.uiPrefs.enableFinancialTips !== false;
+            if (nextDb.settings.enableCardAlerts !== nextCardAl) { nextDb.settings.enableCardAlerts = nextCardAl; changed = true; }
+            if (nextDb.settings.enableFinancialTips !== nextTips) { nextDb.settings.enableFinancialTips = nextTips; changed = true; }
+          }
+        }
+        if (JSON.stringify(nextDb.settings.autoCapturePrefs || {}) !== JSON.stringify(cleanPrefs)) {
+          nextDb.settings.autoCapturePrefs = cleanPrefs;
+          changed = true;
+        }
       }
-    } catch (_) {}
-
-    // 2. Pull profile settings
-    try {
-      const profRows = await sbFetch(`/rest/v1/profiles?user_id=eq.${encodeURIComponent(uid)}&select=*`, {
-        method: "GET",
-        headers
-      });
-      if (Array.isArray(profRows) && profRows[0]) {
-        const p = profRows[0];
-        if (p.currency) nextDb.settings.currency = p.currency;
-        if (p.theme) nextDb.settings.theme = p.theme;
-        if (p.auto_capture_prefs) nextDb.settings.autoCapturePrefs = p.auto_capture_prefs;
-        if (Array.isArray(p.read_notification_ids)) nextDb.readNotificationIds = p.read_notification_ids;
-        if (p.next_id && Number(p.next_id) > Number(nextDb.nextId || 500)) nextDb.nextId = Number(p.next_id);
+      if (Array.isArray(p.read_notification_ids) && JSON.stringify(nextDb.readNotificationIds) !== JSON.stringify(p.read_notification_ids)) {
+        nextDb.readNotificationIds = p.read_notification_ids;
+        changed = true;
       }
-    } catch (_) {}
+      if (p.next_id && Number(p.next_id) > Number(nextDb.nextId || 500)) {
+        nextDb.nextId = Number(p.next_id);
+      }
+    }
 
-    // 3. Pull delta rows per table & merge cleanly by record ID
-    for (const def of TABLE_DEFS) {
-      const filter = cursor
-        ? `user_id=eq.${encodeURIComponent(uid)}&updated_at=gt.${encodeURIComponent(cursor)}&order=id.asc`
-        : `user_id=eq.${encodeURIComponent(uid)}&order=id.asc`;
-      const rows = await sbFetch(`/rest/v1/${def.table}?${filter}`, { method: "GET", headers });
-      if (!Array.isArray(rows) || rows.length === 0) continue;
+    TABLE_DEFS.forEach((def, idx) => {
+      const rows = Array.isArray(tableResults[idx]) ? tableResults[idx] : [];
+      const dirtyUp = dirty.upserts[def.table] || {};
+      const dirtyDel = dirty.deletes[def.table] || {};
+      const localList = Array.isArray(nextDb[def.dbKey]) ? nextDb[def.dbKey] : [];
+
+      const remoteIds = new Set();
+      rows.forEach((r) => {
+        totalRemoteRows++;
+        remoteIds.add(Number(r.id));
+      });
+
+      // En un dispositivo limpio sin datos propios, reemplazar categorías plantilla por las reales de la nube
+      const isFreshDefaultCats =
+        def.table === "categories" &&
+        !hasAnyLocalUserData &&
+        Object.keys(dirtyUp).length === 0 &&
+        Object.keys(dirtyDel).length === 0 &&
+        rows.some((r) => !r.deleted_at);
 
       const byId = new Map();
-      (Array.isArray(nextDb[def.dbKey]) ? nextDb[def.dbKey] : []).forEach((item) => {
-        if (item && item.id != null) byId.set(Number(item.id), item);
-      });
+      if (!isFreshDefaultCats) {
+        localList.forEach((item) => {
+          if (item && item.id != null) byId.set(Number(item.id), item);
+        });
+      } else {
+        changed = true;
+      }
+
+      // Recuperar registros locales antiguos (pre-v2.2.1) que nunca subieron a Supabase (ausentes en nube incluso como borrados)
+      if (!isFreshDefaultCats && (def.table !== "categories" || hasAnyLocalUserData)) {
+        localList.forEach((item) => {
+          if (!item || item.id == null) return;
+          const rid = Number(item.id);
+          const idStr = String(rid);
+          if (!remoteIds.has(rid) && !dirtyUp[idStr] && !dirtyDel[idStr]) {
+            if (!dirty.upserts[def.table]) dirty.upserts[def.table] = {};
+            dirty.upserts[def.table][idStr] = orphanNow;
+            orphanedCount++;
+          }
+        });
+      }
 
       rows.forEach((row) => {
         if (row.updated_at && (!maxUpdatedAt || row.updated_at > maxUpdatedAt)) {
           maxUpdatedAt = row.updated_at;
         }
         const rid = Number(row.id);
+        const idStr = String(rid);
+        // Nunca sobrescribir un registro con cambio local aún pendiente por subir
+        if (dirtyUp[idStr] || dirtyDel[idStr]) return;
+
         if (row.deleted_at) {
-          if (byId.delete(rid)) changed = true;
+          if (byId.delete(rid)) {
+            changed = true;
+            pulledChanges++;
+          }
         } else {
           const mapped = def.fromRow(row);
           const prev = byId.get(rid);
-          if (!prev || JSON.stringify(prev) !== JSON.stringify(mapped)) {
+          // Preservar campos extendidos (cupo/cuota manejo/cuotas de compra) sincronizados vía __nomadeMeta
+          if (def.table === "credit_cards") {
+            const ex = remoteMeta?.cardExtras?.[idStr];
+            mapped.creditLimit = ex ? Number(ex.creditLimit || 0) : Number(prev?.creditLimit || 0);
+            mapped.handlingFee = ex ? Number(ex.handlingFee || 0) : Number(prev?.handlingFee || 0);
+          } else if (def.table === "expenses") {
+            const inst = remoteMeta?.expenseInstallments?.[idStr];
+            mapped.installments = inst ? Math.max(1, Number(inst)) : Math.max(1, Number(prev?.installments || 1));
+          }
+          const prevNorm = prev ? def.fromRow(def.toRow(prev, uid, "")) : null;
+          if (prevNorm && def.table === "credit_cards") {
+            prevNorm.creditLimit = Number(prev?.creditLimit || 0);
+            prevNorm.handlingFee = Number(prev?.handlingFee || 0);
+          } else if (prevNorm && def.table === "expenses") {
+            prevNorm.installments = Math.max(1, Number(prev?.installments || 1));
+          }
+          if (!prevNorm || JSON.stringify(prevNorm) !== JSON.stringify(mapped)) {
             byId.set(rid, mapped);
             changed = true;
+            pulledChanges++;
           }
           if (rid >= Number(nextDb.nextId || 500)) nextDb.nextId = rid + 1;
         }
-        pulledCount++;
       });
 
       nextDb[def.dbKey] = Array.from(byId.values());
+    });
+
+    if (orphanedCount > 0) {
+      saveDirtyQueue(uid, dirty);
     }
 
-    if (maxUpdatedAt) localStorage.setItem(cursorKey, maxUpdatedAt);
-    saveSnap(uid, buildSnapFromDb(nextDb));
-    return { changed, pulledCount, db: nextDb, syncedAt: maxUpdatedAt || new Date().toISOString() };
+    if (maxUpdatedAt) {
+      try { localStorage.setItem(CURSOR_PREFIX + uid, maxUpdatedAt); } catch (_) {}
+    }
+
+    return {
+      changed,
+      pulledChanges,
+      totalRemoteRows,
+      orphanedCount,
+      db: nextDb,
+      syncedAt: maxUpdatedAt || new Date().toISOString()
+    };
   }
 
   async function syncRecords(localDb, opts) {
+    const o = opts || {};
     if (!isCloudConfigured()) {
-      updateStatus("local", "Modo local (conecta Supabase en Paso B)");
+      updateStatus("local", "Modo local (conecta Supabase)");
       return { ok: false, localOnly: true };
     }
-    const sess = await ensureFreshSession();
+    const sess = getSession();
     if (!sess) return { ok: false, reason: "no_session" };
     if (!navigator.onLine) {
-      localStorage.setItem(PENDING_PREFIX + sess.user.id, "1");
-      updateStatus("offline", "Sin conexión · cambios en cola local");
+      updateStatus("offline", "Sin conexión · cambios guardados en cola");
       return { ok: false, offline: true };
     }
-    if (isSyncing) return { ok: true, skipped: true };
-    isSyncing = true;
-    updateStatus("syncing", "Sincronizando registros...");
-    try {
-      const uid = sess.user.id;
-      const isInitialLogin = Boolean(opts && opts.initialLogin);
-      let workingDb = localDb;
-      let pushed = { pushedCount: 0, deletedCount: 0 };
+    if (isSyncing) {
+      queuedSync = { opts: { ...o, silent: o.silent && (!queuedSync || queuedSync.opts.silent) } };
+      return { ok: true, queued: true };
+    }
 
-      // On fresh login on a new device, pull remote first so existing cloud data is loaded before pushing defaults
-      if (isInitialLogin) {
-        const pulled = await pullRecordDeltas(workingDb, true);
-        if (pulled.changed && pulled.db) {
-          workingDb = pulled.db;
-          if (typeof window.__applyCloudDatabase === "function") {
-            window.__applyCloudDatabase(workingDb);
-          }
-        }
-        // If account is brand new in cloud (0 remote categories), push initial clean default categories
-        if (pulled.pulledCount === 0) {
-          pushed = await pushRecordDiffs(workingDb);
-        }
-      } else {
-        pushed = await pushRecordDiffs(workingDb);
-        const pulled = await pullRecordDeltas(workingDb, Boolean(opts && opts.forceFull));
-        if (pulled.changed && pulled.db) {
-          workingDb = pulled.db;
-          if (typeof window.__applyCloudDatabase === "function") {
-            window.__applyCloudDatabase(workingDb);
-          }
+    isSyncing = true;
+    const isSilent = Boolean(o.silent);
+    if (!isSilent) {
+      updateStatus("syncing", "Sincronizando con la nube...");
+    }
+
+    try {
+      let workingDb = localDb || (typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : null);
+      if (!workingDb) return { ok: false, reason: "no_db" };
+
+      // 1. Subir ÚNICAMENTE cambios explícitos en la cola local (nunca sobrescribe con datos viejos)
+      let pushed = await pushDirtyMutations(workingDb, { keepalive: Boolean(o.keepalive) });
+
+      // 2. Descarga paralela completa desde Supabase (inmune a desfase de relojes)
+      const pulled = await pullFromCloud(workingDb);
+
+      if (pulled.changed && pulled.db) {
+        workingDb = pulled.db;
+        if (typeof window.__applyCloudDatabase === "function") {
+          window.__applyCloudDatabase(workingDb, {
+            fromCloud: true,
+            pulledChanges: pulled.pulledChanges,
+            initialLogin: Boolean(o.initialLogin),
+            silent: isSilent
+          });
         }
       }
 
+      // 3. Subir registros locales huérfanos (recuperación pre-v2.2.1) o inicializar cuenta nueva vacía
+      if (pulled.orphanedCount > 0 || (o.initialLogin && pulled.totalRemoteRows === 0)) {
+        const latestDb = typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : workingDb;
+        const extra = await pushDirtyMutations(latestDb, {
+          seedInitialCategories: Boolean(o.initialLogin && pulled.totalRemoteRows === 0)
+        });
+        pushed.pushedCount += extra.pushedCount;
+        pushed.deletedCount += extra.deletedCount;
+      }
+
       const ts = new Date().toISOString();
+      syncState.lastPushed = pushed.pushedCount + pushed.deletedCount;
+      syncState.lastPulled = pulled.pulledChanges;
       updateStatus("synced", `Sincronizado (${detectDeviceLabel()})`, ts);
-      return { ok: true, pushed: pushed.pushedCount, deleted: pushed.deletedCount, syncedAt: ts };
+
+      return {
+        ok: true,
+        pushed: pushed.pushedCount,
+        deleted: pushed.deletedCount,
+        pulledChanges: pulled.pulledChanges,
+        totalRemoteRows: pulled.totalRemoteRows,
+        syncedAt: ts
+      };
     } catch (err) {
-      updateStatus("error", err.message || "Error de sincronización");
+      const msg = (err && err.message) ? err.message : "Error de sincronización";
+      updateStatus("error", msg);
+      if (!isSilent || (err && err.sessionExpired)) {
+        notifySyncToast(msg, true);
+      }
       throw err;
     } finally {
       isSyncing = false;
+      if (queuedSync) {
+        const next = queuedSync;
+        queuedSync = null;
+        const latestDb = typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : localDb;
+        setTimeout(() => {
+          syncRecords(latestDb, next.opts).catch(() => {});
+        }, 80);
+      }
     }
   }
 
   function schedulePush(dbObj) {
-    if (!isCloudConfigured()) return;
-    const sess = getSession();
-    if (!sess) return;
-    localStorage.setItem(PENDING_PREFIX + sess.user.id, "1");
+    if (!isCloudConfigured() || !getSession()) return;
+    if (!navigator.onLine) {
+      updateStatus("offline", "Sin conexión · cambios en cola local");
+      return;
+    }
+    updateStatus("syncing", "Guardando en la nube...");
     if (pushTimer) clearTimeout(pushTimer);
     pushTimer = setTimeout(() => {
-      syncRecords(dbObj, { initialLogin: false }).catch(() => {});
-    }, 1200);
+      pushTimer = null;
+      const latest = typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : dbObj;
+      syncRecords(latest, { initialLogin: false, silent: false }).catch(() => {});
+    }, 350);
+  }
+
+  function flushPendingSync(useKeepalive) {
+    if (!isCloudConfigured() || !getSession() || !navigator.onLine) return;
+    if (getPendingCount() <= 0) return;
+    if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+    const latest = typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : null;
+    if (!latest) return;
+    pushDirtyMutations(latest, { keepalive: Boolean(useKeepalive) }).catch(() => {});
+  }
+
+  function triggerResumeSync(forceNow) {
+    if (!isCloudConfigured() || !getSession() || !navigator.onLine) return;
+    const now = Date.now();
+    if (!forceNow && now - lastResumeSyncAt < 3000) return;
+    lastResumeSyncAt = now;
+    const latest = typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : null;
+    if (!latest) return;
+    syncRecords(latest, { initialLogin: false, silent: true }).catch(() => {});
   }
 
   // ===== Respaldo Cifrado AES-256-GCM + PBKDF2-SHA256 =====
@@ -1075,9 +1479,12 @@
       const sess = getSession();
       const sub = getSubscription();
       const planInfo = getPlanLimits();
+      const curDb = (typeof getCurrentDb === "function" ? getCurrentDb() : null) || {};
+      const pendingCount = getPendingCount();
       const lastTxt = syncState.lastSyncAt
         ? new Date(syncState.lastSyncAt).toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" })
-        : "Al iniciar sesión";
+        : "Automática al iniciar";
+      const statsTxt = `${(curDb.expenses || []).length} gastos · ${(curDb.budgets || []).length} presupuestos · ${(curDb.incomeEntries || []).length} ingresos · ${(curDb.creditCards || []).length} tarjetas`;
 
       root.innerHTML = `
         <div class="modal-backdrop" id="cloud-modal-backdrop">
@@ -1085,7 +1492,7 @@
             <div class="modal-head">
               <div>
                 <h2 class="modal-title">Mi Cuenta y Protección de Datos</h2>
-                <div class="card-sub">Web · iPhone (iOS) · Android · Sincronización por registro</div>
+                <div class="card-sub">Web · iPhone (iOS) · Android · Sincronización automática v${esc(cfg.appVersion)}</div>
               </div>
               <button type="button" class="btn btn-ghost btn-icon" id="cloud-close-btn" aria-label="Cerrar">✕</button>
             </div>
@@ -1102,6 +1509,7 @@
                   <div class="text-xs text-muted">
                     ${sess ? `${esc(sess.user.email)} · ${esc(syncState.message)} · ${esc(lastTxt)}` : esc(syncState.message)}
                   </div>
+                  ${sess ? `<div class="text-xs text-muted" style="margin-top:3px;">${esc(statsTxt)}${pendingCount > 0 ? ` · <strong>${pendingCount} pendiente${pendingCount === 1 ? "" : "s"} por subir</strong>` : " · Sincronización en tiempo real activa"}</div>` : ""}
                 </div>
               </div>
               ${sess ? `<button type="button" class="btn btn-primary btn-sm" id="cloud-sync-now-btn">Sincronizar</button>` : ""}
@@ -1166,9 +1574,16 @@
       const syncBtn = document.getElementById("cloud-sync-now-btn");
       if (syncBtn) {
         syncBtn.onclick = async () => {
+          syncBtn.disabled = true;
+          syncBtn.textContent = "Sincronizando...";
           try {
-            const res = await syncRecords(getCurrentDb(), { forceFull: true });
-            renderModal(`Sincronización completada (${res.pushed || 0} cambios subidos).`, false);
+            const res = await syncRecords(getCurrentDb(), { forceFull: true, silent: false });
+            const up = (res.pushed || 0) + (res.deleted || 0);
+            const down = res.pulledChanges || 0;
+            const summary = (up === 0 && down === 0)
+              ? "Sincronización completada · Todos tus dispositivos están al día."
+              : `Sincronización completada · ↓ ${down} recibidos · ↑ ${up} subidos.`;
+            renderModal(summary, false);
           } catch (err) {
             renderModal(err.message || "Error al sincronizar.", true);
           }
@@ -1225,9 +1640,9 @@
           try {
             const restored = await importEncryptedBackup(await file.text(), pass);
             if (typeof window.__applyCloudDatabase === "function") {
-              window.__applyCloudDatabase(restored, { pushAfterImport: true });
+              window.__applyCloudDatabase(restored, { pushAfterImport: true, markAllDirty: true });
             }
-            renderModal("Respaldo importado y aplicado a tu cuenta.", false);
+            renderModal("Respaldo importado y sincronizándose automáticamente con la nube.", false);
           } catch (err) {
             renderModal(err.message, true);
           } finally {
@@ -1240,6 +1655,17 @@
     renderModal("", false);
   }
 
+  function startLivePolling() {
+    if (livePollTimer) return;
+    livePollTimer = setInterval(() => {
+      if (document.visibilityState !== "visible" || !navigator.onLine) return;
+      if (!isCloudConfigured() || !getSession() || isSyncing) return;
+      const latest = typeof window.__getNomadeDatabase === "function" ? window.__getNomadeDatabase() : null;
+      if (!latest) return;
+      syncRecords(latest, { initialLogin: false, silent: true }).catch(() => {});
+    }, 20000);
+  }
+
   function init() {
     const sess = getSession();
     if (isCloudConfigured() && sess) {
@@ -1250,12 +1676,11 @@
       updateStatus("local", "Modo local · listo para conectar Supabase");
     }
     renderIosInstallBannerIfNeeded();
+    startLivePolling();
   }
 
   window.addEventListener("online", () => {
-    if (isCloudConfigured() && getSession() && typeof window.__getNomadeDatabase === "function") {
-      syncRecords(window.__getNomadeDatabase(), { initialLogin: false }).catch(() => {});
-    }
+    triggerResumeSync(true);
   });
 
   window.addEventListener("offline", () => {
@@ -1263,10 +1688,24 @@
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && isCloudConfigured() && getSession() && navigator.onLine && typeof window.__getNomadeDatabase === "function") {
-      syncRecords(window.__getNomadeDatabase(), { initialLogin: false }).catch(() => {});
+    if (document.visibilityState === "hidden") {
+      flushPendingSync(true);
+    } else if (document.visibilityState === "visible") {
+      triggerResumeSync(false);
     }
   });
+
+  window.addEventListener("focus", () => {
+    triggerResumeSync(false);
+  });
+
+  window.addEventListener("pagehide", () => {
+    flushPendingSync(true);
+  });
+
+  window.__onAppResumeSync = () => {
+    triggerResumeSync(true);
+  };
 
   document.addEventListener("DOMContentLoaded", init);
 
@@ -1282,8 +1721,12 @@
     handleOAuthCallback,
     signOut,
     deleteAccountPermanently,
+    recordLocalMutations,
+    getPendingCount,
+    flushPendingSync,
+    triggerResumeSync,
     syncRecords,
-    syncNow: (dbObj) => syncRecords(dbObj, { forceFull: true }),
+    syncNow: (dbObj) => syncRecords(dbObj, { forceFull: true, silent: false }),
     schedulePush,
     wipeAllLocalUserCaches,
     exportEncryptedBackup,

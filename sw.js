@@ -1,5 +1,5 @@
-/* NÓMADE v2.1.0 — Service Worker Offline-First (Web + iOS PWA + Android Web) */
-const CACHE_NAME = "nomade-pwa-v2.1.0";
+/* NÓMADE v2.3.0 — Service Worker Offline-First (Web + iOS PWA + Android Web) */
+const CACHE_NAME = "nomade-pwa-v2.3.0";
 const APP_SHELL = [
   "./",
   "./index.html",

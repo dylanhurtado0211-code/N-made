@@ -139,8 +139,8 @@
       userName: "Nómade",
       reminderTimes: ["09:00", "14:00", "20:00"],
       enableExpenseReminders: false,
-      enableFinancialTips: false,
-      enableCardAlerts: false
+      enableFinancialTips: true,
+      enableCardAlerts: true
     };
   }
 
@@ -162,6 +162,8 @@
       savingsTransactions: [],
       incomeSources: [],
       incomeEntries: [],
+      autoCaptureLog: [],
+      recurringItems: [],
       nextId: 500
     };
   }
@@ -183,7 +185,7 @@
     const distinctCardColors = CARD_COLORS.map((x) => x.value);
     const usedCardColors = new Set();
     const creditCards = pick("creditCards", "credit_cards").map((c, i) => {
-      let chosen = distinctCardColors[i % distinctCardColors.length];
+      let chosen = c.color || distinctCardColors[i % distinctCardColors.length];
       if (usedCardColors.has(chosen)) {
         chosen = distinctCardColors.find((col) => !usedCardColors.has(col)) || chosen;
       }
@@ -194,6 +196,8 @@
         bank: String(c.bank ?? "Otro"),
         cutoffDay: Number(c.cutoffDay ?? c.cutoff_day ?? 15),
         paymentDay: Number(c.paymentDay ?? c.payment_day ?? 2),
+        creditLimit: Number(c.creditLimit ?? c.credit_limit ?? 0),
+        handlingFee: Number(c.handlingFee ?? c.handling_fee ?? 0),
         color: chosen
       };
     });
@@ -208,7 +212,8 @@
       paymentMethod: String(e.paymentMethod ?? e.payment_method ?? "cash"),
       creditCardId: e.creditCardId ?? e.credit_card_id ?? null,
       bank: e.bank ?? null,
-      sourceTag: e.sourceTag ?? e.source_tag ?? null
+      sourceTag: e.sourceTag ?? e.source_tag ?? null,
+      installments: Math.max(1, Number(e.installments || 1))
     }));
 
     const budgets = pick("budgets", "budgets").map((b, i) => ({
@@ -300,6 +305,8 @@
       savingsTransactions,
       incomeSources,
       incomeEntries,
+      autoCaptureLog: pick("autoCaptureLog", "auto_capture_log"),
+      recurringItems: Array.isArray(raw.recurringItems) ? raw.recurringItems : [],
       nextId: Number(raw.nextId || 2000)
     };
   }
@@ -307,6 +314,8 @@
   function migrateToMonoTheme(parsed) {
     if (!parsed || typeof parsed !== "object") return parsed;
     if (!parsed.settings) parsed.settings = defaultSettings();
+    if (!Array.isArray(parsed.recurringItems)) parsed.recurringItems = [];
+    if (!Array.isArray(parsed.autoCaptureLog)) parsed.autoCaptureLog = [];
     if (parsed.settings.paletteVersion !== "mono_v8") {
       parsed.settings = { ...defaultSettings(), ...parsed.settings, theme: "dark", paletteVersion: "mono_v8" };
       if (Array.isArray(parsed.categories)) {
@@ -321,7 +330,7 @@
       if (Array.isArray(parsed.incomeSources)) {
         parsed.incomeSources = parsed.incomeSources.map((s, i) => ({ ...s, color: remapColorimetric(s.color, i) }));
       }
-      saveDB(parsed);
+      saveDB(parsed, { skipCloud: true });
     }
     return parsed;
   }
@@ -354,6 +363,7 @@
       incomeSources: [],
       incomeEntries: [],
       autoCaptureLog: [],
+      recurringItems: [],
       nextId: 500
     };
   }
@@ -393,6 +403,15 @@
 
   function saveDB(db, opts) {
     const activeKey = getActiveStorageKey();
+    let prevDb = null;
+    const shouldSync = (!opts || !opts.skipCloud) && typeof window !== "undefined" && window.NomadeCloud;
+    if (shouldSync) {
+      try {
+        const prevRaw = localStorage.getItem(activeKey);
+        if (prevRaw) prevDb = JSON.parse(prevRaw);
+      } catch (_) {}
+    }
+
     const serialized = JSON.stringify(db);
     try {
       if (typeof window.MisGastosNative !== "undefined" && window.MisGastosNative.saveSqliteGraph) {
@@ -402,14 +421,30 @@
     try {
       localStorage.setItem(activeKey, serialized);
     } catch (_) {}
-    if ((!opts || !opts.skipCloud) && typeof window !== "undefined" && window.NomadeCloud && typeof window.NomadeCloud.schedulePush === "function") {
-      window.NomadeCloud.schedulePush(db);
+
+    if (shouldSync) {
+      if (typeof window.NomadeCloud.recordLocalMutations === "function") {
+        window.NomadeCloud.recordLocalMutations(prevDb, db, Boolean(opts && opts.markAllDirty));
+      }
+      if (typeof window.NomadeCloud.schedulePush === "function") {
+        window.NomadeCloud.schedulePush(db);
+      }
     }
   }
 
+  let lastAllocId = 0;
   function allocId(db) {
-    db.nextId = (db.nextId || 500) + 1;
-    return db.nextId;
+    // ID único entre dispositivos (Web, Android, iPhone) dentro de PostgreSQL INT4 (<= 2,147,483,647)
+    const timePart = Math.abs(Math.floor((Date.now() - 1700000000000) / 100)) % 2000000;
+    const randPart = Math.floor(Math.random() * 900) + 100;
+    let candidate = (timePart * 1000) + randPart;
+    if (!Number.isFinite(candidate) || candidate <= 1000 || candidate > 2100000000) {
+      candidate = Math.max(1001, Number(db.nextId || 500) + 1);
+    }
+    if (candidate <= lastAllocId) candidate = lastAllocId + 1;
+    lastAllocId = candidate;
+    db.nextId = Math.max(Number(db.nextId || 500) + 1, candidate + 1);
+    return candidate;
   }
 
   function formatMoney(amount, currencyCode) {
@@ -457,27 +492,68 @@
   }
 
   function calcDebtProgress(debt, payments) {
+    const P = Math.max(0, Number(debt.principal) || 0);
+    const r = Math.max(0, Number(debt.monthlyRate) || 0) / 100;
+    const n = Math.max(1, parseInt(debt.termMonths, 10) || 1);
     const { cuota, totalPayable, totalInterest, schedule } = calcAmortization(
-      debt.principal,
+      P,
       debt.monthlyRate,
-      debt.termMonths,
+      n,
       debt.startDate
     );
-    const paidTotal = payments.reduce((acc, p) => acc + Number(p.amount || 0), 0);
-    let coveredPeriods = schedule.length;
-    let cum = 0;
-    for (let i = 0; i < schedule.length; i++) {
-      cum += schedule[i].payment;
-      if (paidTotal < cum - 0.01) {
-        coveredPeriods = i;
+
+    const sortedPayments = [...(payments || [])].sort((a, b) =>
+      String(a.paymentDate || "").localeCompare(String(b.paymentDate || ""))
+    );
+    const paidTotal = sortedPayments.reduce((acc, p) => acc + Math.max(0, Number(p.amount || 0)), 0);
+
+    // Agrupar pagos por mes calendario para que los abonos extraordinarios del mismo mes reduzcan 100% capital
+    const byMonth = new Map();
+    sortedPayments.forEach((p) => {
+      const ym = String(p.paymentDate || "0000-00").slice(0, 7);
+      byMonth.set(ym, (byMonth.get(ym) || 0) + Math.max(0, Number(p.amount || 0)));
+    });
+
+    let balance = P;
+    let actualInterestPaid = 0;
+    let monthsWithPayments = 0;
+    for (const [, monthPaid] of byMonth.entries()) {
+      if (balance <= 0.01) break;
+      monthsWithPayments++;
+      const interestDue = r === 0 ? 0 : balance * r;
+      const interestPart = Math.min(monthPaid, interestDue);
+      const principalPart = Math.max(0, monthPaid - interestDue);
+      actualInterestPaid += interestPart;
+      balance = Math.max(0, balance - principalPart);
+    }
+
+    if (balance <= 1) balance = 0;
+
+    // Proyectar meses e intereses restantes con el saldo real tras abonos parciales/extraordinarios
+    let simBal = balance;
+    let remainingMonths = 0;
+    let projectedRemainingInterest = 0;
+    while (simBal > 1 && remainingMonths < Math.max(n + 24, 480)) {
+      const intr = r === 0 ? 0 : simBal * r;
+      const pay = Math.min(simBal + intr, cuota);
+      if (pay <= intr && r > 0) {
+        remainingMonths = n;
         break;
       }
+      projectedRemainingInterest += intr;
+      simBal = Math.max(0, simBal - (pay - intr));
+      remainingMonths++;
     }
-    const remainingBalance =
-      coveredPeriods >= schedule.length
-        ? 0
-        : schedule[coveredPeriods]?.beginBalance ?? debt.principal;
-    const pct = totalPayable > 0 ? Math.min(100, (paidTotal / totalPayable) * 100) : 100;
+
+    const isPaidOff = balance <= 0;
+    const interestSaved = sortedPayments.length > 0
+      ? Math.max(0, totalInterest - (actualInterestPaid + projectedRemainingInterest))
+      : 0;
+    const coveredPeriods = isPaidOff
+      ? schedule.length
+      : Math.min(schedule.length, Math.max(monthsWithPayments, Math.floor(cuota > 0 ? paidTotal / cuota : 0)));
+    const pct = P > 0 ? Math.min(100, Math.max(0, ((P - balance) / P) * 100)) : 100;
+
     return {
       cuota,
       totalPayable,
@@ -485,9 +561,244 @@
       schedule,
       paidTotal,
       coveredPeriods,
-      remainingBalance,
-      pct,
-      isPaidOff: coveredPeriods >= schedule.length
+      remainingBalance: balance,
+      remainingMonths: isPaidOff ? 0 : remainingMonths,
+      interestSaved,
+      pct: isPaidOff ? 100 : pct,
+      isPaidOff
+    };
+  }
+
+  // Estrategia Experta de Deudas: Avalancha (mayor tasa) vs. Bola de Nieve (menor saldo)
+  function simulateDebtPayoffStrategy(debts, debtPayments, extraMonthly, mode) {
+    const stratMode = mode === "snowball" ? "snowball" : "avalanche";
+    const extra = Math.max(0, Number(extraMonthly) || 0);
+
+    const activeDebts = (debts || []).map((d) => {
+      const pays = (debtPayments || []).filter((p) => Number(p.debtId) === Number(d.id));
+      const prog = calcDebtProgress(d, pays);
+      return {
+        id: d.id,
+        name: d.name,
+        monthlyRate: Math.max(0, Number(d.monthlyRate) || 0),
+        balance: prog.remainingBalance,
+        cuota: prog.cuota,
+        remainingMonths: prog.remainingMonths,
+        isPaidOff: prog.isPaidOff
+      };
+    }).filter((d) => !d.isPaidOff && d.balance > 1);
+
+    const ordered = [...activeDebts].sort((a, b) =>
+      stratMode === "avalanche"
+        ? (b.monthlyRate - a.monthlyRate) || (a.balance - b.balance)
+        : (a.balance - b.balance) || (b.monthlyRate - a.monthlyRate)
+    );
+
+    if (ordered.length === 0) {
+      return {
+        mode: stratMode,
+        ordered: [],
+        monthsBase: 0,
+        monthsWithExtra: 0,
+        monthsSaved: 0,
+        interestBase: 0,
+        interestWithExtra: 0,
+        interestSaved: 0,
+        totalMonthlyCuota: 0,
+        topDebt: null
+      };
+    }
+
+    function runPass(extraBudget) {
+      const items = ordered.map((d) => ({ ...d, bal: d.balance, payoffMonth: null }));
+      const totalCommitted = items.reduce((s, d) => s + d.cuota, 0) + extraBudget;
+      let months = 0;
+      let totalInt = 0;
+
+      while (items.some((d) => d.bal > 1) && months < 480) {
+        months++;
+        let budget = totalCommitted;
+
+        // 1. Interés mensual + cuota mínima de cada deuda activa
+        for (const d of items) {
+          if (d.bal <= 1) continue;
+          const intr = d.bal * (d.monthlyRate / 100);
+          totalInt += intr;
+          d.bal += intr;
+          const minPay = Math.min(d.bal, d.cuota, budget);
+          d.bal = Math.max(0, d.bal - minPay);
+          budget = Math.max(0, budget - minPay);
+          if (d.bal <= 1) {
+            d.bal = 0;
+            if (!d.payoffMonth) d.payoffMonth = months;
+          }
+        }
+
+        // 2. Aplicar excedente (abono extra + cuotas liberadas) a la deuda prioritaria según estrategia
+        for (const d of items) {
+          if (budget <= 0.01) break;
+          if (d.bal <= 1) continue;
+          const addPay = Math.min(d.bal, budget);
+          d.bal = Math.max(0, d.bal - addPay);
+          budget -= addPay;
+          if (d.bal <= 1) {
+            d.bal = 0;
+            if (!d.payoffMonth) d.payoffMonth = months;
+          }
+        }
+      }
+
+      return { months, totalInterest: totalInt, items };
+    }
+
+    const base = runPass(0);
+    const boosted = runPass(extra);
+
+    return {
+      mode: stratMode,
+      ordered: ordered.map((d, idx) => ({
+        ...d,
+        priority: idx + 1,
+        payoffMonth: boosted.items[idx]?.payoffMonth || d.remainingMonths
+      })),
+      monthsBase: base.months,
+      monthsWithExtra: boosted.months,
+      monthsSaved: Math.max(0, base.months - boosted.months),
+      interestBase: base.totalInterest,
+      interestWithExtra: boosted.totalInterest,
+      interestSaved: Math.max(0, base.totalInterest - boosted.totalInterest),
+      totalMonthlyCuota: ordered.reduce((s, d) => s + d.cuota, 0),
+      topDebt: ordered[0] || null
+    };
+  }
+
+  // Normalización mensual de fuentes de ingreso según frecuencia real
+  function normalizeIncomeMonthly(amount, frequency) {
+    const val = Math.max(0, Number(amount) || 0);
+    switch (String(frequency || "monthly")) {
+      case "biweekly": return val * 2;
+      case "weekly": return val * (52 / 12);
+      case "quarterly": return val / 3;
+      case "annual": return val / 12;
+      case "one-time": return 0;
+      default: return val;
+    }
+  }
+
+  // Proyección de compras a cuotas con tarjeta de crédito (próximos N meses)
+  function calcInstallmentProjection(db, startYm, horizonMonths = 6) {
+    const horizon = [];
+    for (let i = 0; i < horizonMonths; i++) {
+      horizon.push({ month: shiftMonthISO(startYm, i), total: 0, count: 0, items: [] });
+    }
+    const horizonMap = new Map(horizon.map((h) => [h.month, h]));
+    let totalActiveInstallmentBalance = 0;
+
+    (db.expenses || []).forEach((e) => {
+      if (e.paymentMethod !== "card") return;
+      const inst = Math.max(1, parseInt(e.installments || 1, 10) || 1);
+      if (inst <= 1 || !e.date) return;
+      const baseYm = String(e.date).slice(0, 7);
+      const monthlyShare = Number(e.amount || 0) / inst;
+      for (let k = 0; k < inst; k++) {
+        const targetYm = shiftMonthISO(baseYm, k);
+        if (targetYm >= startYm) {
+          totalActiveInstallmentBalance += monthlyShare;
+        }
+        const bucket = horizonMap.get(targetYm);
+        if (bucket) {
+          bucket.total += monthlyShare;
+          bucket.count += 1;
+          bucket.items.push({
+            id: e.id,
+            description: e.description,
+            creditCardId: e.creditCardId,
+            installmentNum: k + 1,
+            installments: inst,
+            share: monthlyShare
+          });
+        }
+      }
+    });
+
+    return { months: horizon, totalActiveInstallmentBalance };
+  }
+
+  // Patrimonio Neto y Puntaje de Salud Financiera (0–100)
+  function calcNetWorthAndHealth(db, ym) {
+    const assets = (db.savingsAccounts || []).reduce((s, a) => s + Math.max(0, Number(a.balance || 0)), 0);
+    const debtLiabilities = (db.debts || []).reduce((s, d) => {
+      const pays = (db.debtPayments || []).filter((p) => Number(p.debtId) === Number(d.id));
+      return s + calcDebtProgress(d, pays).remainingBalance;
+    }, 0);
+    const monthExps = (db.expenses || []).filter((e) => e.date && String(e.date).startsWith(ym));
+    const cardLiabilities = monthExps
+      .filter((e) => e.paymentMethod === "card")
+      .reduce((s, e) => s + Math.max(0, Number(e.amount || 0)), 0);
+    const netWorth = assets - debtLiabilities - cardLiabilities;
+
+    const monthSpent = monthExps.reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
+    const monthInc = (db.incomeEntries || [])
+      .filter((i) => i.date && String(i.date).startsWith(ym))
+      .reduce((s, i) => s + Number(i.amount || 0), 0);
+
+    // 1. Tasa de ahorro (0–35 pts; >=20% = 35 pts)
+    const savingsRatePct = monthInc > 0 ? ((monthInc - monthSpent) / monthInc) * 100 : (assets > 0 && monthSpent === 0 ? 20 : 0);
+    const savingsPts = monthInc > 0
+      ? Math.round(Math.max(0, Math.min(35, (savingsRatePct / 20) * 35)))
+      : (assets > 0 ? 20 : 12);
+
+    // 2. Cumplimiento de presupuestos (0–35 pts)
+    const monthBudgets = (db.budgets || []).filter((b) => b.month === ym);
+    let budgetPts = 24;
+    if (monthBudgets.length > 0) {
+      const totalLim = monthBudgets.reduce((s, b) => s + Number(b.amount || 0), 0);
+      const covered = new Set();
+      monthBudgets.forEach((b) => {
+        const tree = getCategoryTreeIds(db.categories || [], b.categoryId);
+        monthExps.forEach((e) => { if (tree.has(Number(e.categoryId))) covered.add(e.id); });
+      });
+      const spentInBudgets = monthExps
+        .filter((e) => covered.has(e.id))
+        .reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
+      const ratio = totalLim > 0 ? spentInBudgets / totalLim : 0;
+      if (ratio <= 0.85) budgetPts = 35;
+      else if (ratio <= 1.0) budgetPts = 30;
+      else if (ratio <= 1.2) budgetPts = 18;
+      else budgetPts = 8;
+    }
+
+    // 3. Carga de endeudamiento mensual vs ingresos (0–30 pts; cuota <=20% ingreso = 30 pts)
+    const monthlyDebtCuota = (db.debts || []).reduce((s, d) => {
+      const pays = (db.debtPayments || []).filter((p) => Number(p.debtId) === Number(d.id));
+      const p = calcDebtProgress(d, pays);
+      return s + (p.isPaidOff ? 0 : p.cuota);
+    }, 0);
+    let debtPts = 30;
+    if (monthlyDebtCuota > 0) {
+      const dti = monthInc > 0 ? monthlyDebtCuota / monthInc : 0.45;
+      if (dti <= 0.2) debtPts = 30;
+      else if (dti <= 0.35) debtPts = 22;
+      else if (dti <= 0.5) debtPts = 13;
+      else debtPts = 5;
+    }
+
+    const healthScore = Math.max(0, Math.min(100, savingsPts + budgetPts + debtPts));
+    const healthLabel = healthScore >= 80 ? "Excelente" : (healthScore >= 65 ? "Sólida" : (healthScore >= 45 ? "En ajuste" : "Atención"));
+    const healthClass = healthScore >= 65 ? "ok" : (healthScore >= 45 ? "warn" : "bad");
+
+    return {
+      assets,
+      debtLiabilities,
+      cardLiabilities,
+      netWorth,
+      healthScore,
+      healthLabel,
+      healthClass,
+      savingsRatePct,
+      savingsPts,
+      budgetPts,
+      debtPts
     };
   }
 
@@ -524,11 +835,13 @@
       Math.min(card.paymentDay, daysInMonth(nextCyclePayYear, nextCyclePayMonth))
     );
 
-    const maxFreeDays = Math.round((nextCyclePayDate.getTime() - windowStart.getTime()) / 86400000);
-
     // Días gratis si compras HOY
     const targetPayForToday = todayDay > card.cutoffDay ? nextCyclePayDate : paymentDate;
     const freeDaysToday = Math.max(1, Math.round((targetPayForToday.getTime() - refDate.getTime()) / 86400000));
+    const maxFreeDays = Math.max(
+      freeDaysToday,
+      Math.round((nextCyclePayDate.getTime() - windowStart.getTime()) / 86400000)
+    );
     const daysUntilPayment = Math.ceil((paymentDate.getTime() - refDate.getTime()) / 86400000);
 
     return {
@@ -542,6 +855,159 @@
       daysUntilPayment,
       isOptimalToday: todayDay > card.cutoffDay && todayDay <= card.cutoffDay + 10,
       cycleLabel: nextMonthOffset === 1 ? "mes siguiente" : "mismo mes"
+    };
+  }
+
+  // Motor Experto (40 años en Tarjetas): evalúa plazo exacto a 0% para cualquier fecha de compra
+  function evaluateCardForPurchaseDate(card, year, month0, purchaseDay) {
+    const dim = daysInMonth(year, month0);
+    const safeDay = Math.min(dim, Math.max(1, Number(purchaseDay) || 1));
+    const pDate = new Date(year, month0, safeDay);
+    const cutoffDay = Math.min(31, Math.max(1, Number(card.cutoffDay) || 15));
+    const paymentDay = Math.min(31, Math.max(1, Number(card.paymentDay) || 2));
+    const curCutoffDay = Math.min(cutoffDay, dim);
+
+    // Si compras ESTRICTAMENTE después del corte, entra al corte del mes siguiente.
+    // Si compras antes o el mismo día del corte, puede caer en el cierre actual.
+    let stmtYear = year;
+    let stmtMonth0 = month0;
+    if (safeDay > curCutoffDay) {
+      stmtMonth0 += 1;
+      if (stmtMonth0 > 11) { stmtMonth0 = 0; stmtYear += 1; }
+    }
+    const stmtCutoffDate = new Date(stmtYear, stmtMonth0, Math.min(cutoffDay, daysInMonth(stmtYear, stmtMonth0)));
+
+    let payYear = stmtYear;
+    let payMonth0 = stmtMonth0 + (paymentDay <= cutoffDay ? 1 : 0);
+    if (payMonth0 > 11) { payMonth0 -= 12; payYear += 1; }
+    const payDate = new Date(payYear, payMonth0, Math.min(paymentDay, daysInMonth(payYear, payMonth0)));
+    const paymentBufferDate = new Date(payDate.getTime() - 2 * 86400000);
+
+    const freeDays = Math.max(1, Math.round((payDate.getTime() - pDate.getTime()) / 86400000));
+    const daysToCutoff = Math.round((stmtCutoffDate.getTime() - pDate.getTime()) / 86400000);
+    const waitDaysNeeded = Math.max(1, daysToCutoff + 1);
+
+    let afterPayY = payYear;
+    let afterPayM = payMonth0 + 1;
+    if (afterPayM > 11) { afterPayM -= 12; afterPayY += 1; }
+    const afterCutoffPayDate = new Date(afterPayY, afterPayM, Math.min(paymentDay, daysInMonth(afterPayY, afterPayM)));
+    const waitDate = new Date(stmtCutoffDate.getTime() + 86400000);
+    const rawMaxCycle = Math.round((afterCutoffPayDate.getTime() - waitDate.getTime()) / 86400000);
+    const maxCycleDays = Math.max(freeDays, rawMaxCycle);
+
+    const zone = freeDays >= 40 ? "opt" : (freeDays >= 28 ? "warn" : "bad");
+    const isCutoffTrap = daysToCutoff >= 0 && daysToCutoff <= 2;
+
+    return {
+      card,
+      freeDays,
+      stmtCutoffDate,
+      payDate,
+      paymentBufferDate,
+      daysToCutoff,
+      waitDaysNeeded,
+      maxCycleDays,
+      zone,
+      isCutoffTrap
+    };
+  }
+
+  // Arbitraje de Liquidez (Float): ganancia en cuenta rentable vs costo típico a 12 cuotas (26% E.A.)
+  function calcFloatArbitrage(amount, freeDays, annualRatePct) {
+    const principal = Math.max(0, Number(amount) || 0);
+    const days = Math.max(0, Number(freeDays) || 0);
+    const rate = Math.max(0, Number(annualRatePct) || 0);
+    const dailyRate = Math.pow(1 + rate / 100, 1 / 365) - 1;
+    const floatProfit = principal * (Math.pow(1 + dailyRate, days) - 1);
+
+    const mRate26 = Math.pow(1 + 0.26, 1 / 12) - 1;
+    const pmt12 = principal > 0 ? principal * (mRate26 / (1 - Math.pow(1 + mRate26, -12))) : 0;
+    const lostInterest12 = Math.max(0, pmt12 * 12 - principal);
+
+    return { floatProfit, lostInterest12 };
+  }
+
+  // Diagnóstico completo del portafolio de tarjetas: ganadora del día, curva de 31 días y escalera de cortes
+  function analyzeCardPortfolio(cards, year, month0, selectedDay) {
+    const list = Array.isArray(cards) ? cards : [];
+    const totalDays = daysInMonth(year, month0);
+    const safeDay = Math.min(totalDays, Math.max(1, Number(selectedDay) || 1));
+    if (!list.length) {
+      return {
+        evals: [],
+        best: null,
+        worst: null,
+        gainDays: 0,
+        soonCutoff: null,
+        dayWinners: [],
+        avgDays: 0,
+        weakDays: [],
+        score: 0,
+        minGap: 0,
+        maxGap: 0,
+        tightPair: null,
+        recommendedCutoffDay: 15,
+        sortedCutoffs: []
+      };
+    }
+
+    const evals = list
+      .map((c) => evaluateCardForPurchaseDate(c, year, month0, safeDay))
+      .sort((a, b) => b.freeDays - a.freeDays);
+    const best = evals[0];
+    const worst = evals[evals.length - 1];
+    const gainDays = best.freeDays - worst.freeDays;
+
+    const soonCutoff = evals
+      .filter((e) => e.waitDaysNeeded >= 1 && e.waitDaysNeeded <= 4 && e.maxCycleDays >= best.freeDays + 8)
+      .sort((a, b) => b.maxCycleDays - a.maxCycleDays)[0] || null;
+
+    const dayWinners = [];
+    for (let d = 1; d <= totalDays; d++) {
+      const winner = list
+        .map((c) => evaluateCardForPurchaseDate(c, year, month0, d))
+        .sort((a, b) => b.freeDays - a.freeDays)[0];
+      dayWinners.push({ day: d, ...winner });
+    }
+
+    const avgDays = dayWinners.reduce((s, x) => s + x.freeDays, 0) / dayWinners.length;
+    const weakDays = dayWinners.filter((x) => x.freeDays < 30);
+
+    const sortedCutoffs = [...list].sort((a, b) => Number(a.cutoffDay) - Number(b.cutoffDay));
+    const gaps = [];
+    for (let i = 0; i < sortedCutoffs.length; i++) {
+      const a = sortedCutoffs[i];
+      const b = sortedCutoffs[(i + 1) % sortedCutoffs.length];
+      const diff = Number(b.cutoffDay) > Number(a.cutoffDay)
+        ? Number(b.cutoffDay) - Number(a.cutoffDay)
+        : (30 - Number(a.cutoffDay) + Number(b.cutoffDay));
+      gaps.push({ a, b, diff: sortedCutoffs.length === 1 ? 30 : diff });
+    }
+    const minGap = gaps.length ? Math.min(...gaps.map((g) => g.diff)) : 0;
+    const maxGap = gaps.length ? Math.max(...gaps.map((g) => g.diff)) : 30;
+    const tightPair = sortedCutoffs.length > 1 ? gaps.find((g) => g.diff === minGap && g.diff <= 3) || null : null;
+    const step = Math.max(7, Math.round(30 / Math.max(2, sortedCutoffs.length)));
+    const recommendedCutoffDay = ((Number(sortedCutoffs[0].cutoffDay) + step - 1) % 28) + 1;
+    const score = Math.max(
+      30,
+      Math.min(100, Math.round(100 - weakDays.length * 3.5 - Math.max(0, maxGap - 14) * 1.5))
+    );
+
+    return {
+      evals,
+      best,
+      worst,
+      gainDays,
+      soonCutoff,
+      dayWinners,
+      avgDays,
+      weakDays,
+      score,
+      minGap,
+      maxGap,
+      tightPair,
+      recommendedCutoffDay,
+      sortedCutoffs
     };
   }
 
@@ -879,17 +1345,20 @@
       } catch (_) {}
     },
     getAutoCaptureStatus(db) {
-      try {
-        if (this.isAndroid() && window.MisGastosNative.getAutoCaptureStatus) {
-          return JSON.parse(window.MisGastosNative.getAutoCaptureStatus());
-        }
-      } catch (_) {}
+      const hasCloudUser = typeof window !== "undefined" && window.NomadeCloud && typeof window.NomadeCloud.getActiveUserId === "function" && Boolean(window.NomadeCloud.getActiveUserId());
+      if (!hasCloudUser) {
+        try {
+          if (this.isAndroid() && window.MisGastosNative.getAutoCaptureStatus) {
+            return JSON.parse(window.MisGastosNative.getAutoCaptureStatus());
+          }
+        } catch (_) {}
+      }
       const prefs = (db && db.settings && db.settings.autoCapturePrefs) || {
         enabled: true, googleWallet: true, banks: true, dedup120s: true, detectOtherBanks: false
       };
       return {
-        supported: false,
-        shareTargetReady: false,
+        supported: this.isAndroid(),
+        shareTargetReady: this.isAndroid(),
         androidApi: 0,
         prefs,
         logs: (db && Array.isArray(db.autoCaptureLog)) ? db.autoCaptureLog : []
@@ -995,7 +1464,14 @@
     formatMoney,
     calcAmortization,
     calcDebtProgress,
+    simulateDebtPayoffStrategy,
+    normalizeIncomeMonthly,
+    calcInstallmentProjection,
+    calcNetWorthAndHealth,
     calcCardCycle,
+    evaluateCardForPurchaseDate,
+    calcFloatArbitrage,
+    analyzeCardPortfolio,
     getCategoryTreeIds,
     parseTransactionNotification,
     applyWebAutoCapture,

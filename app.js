@@ -5,12 +5,12 @@
   const { ICONS } = C;
 
   const NAV_ITEMS = [
-    { id: "dashboard", label: "Resumen", eyebrow: "Panel Principal", icon: ICONS.dashboard },
+    { id: "dashboard", label: "Dashboard", eyebrow: "Panel Principal", icon: ICONS.dashboard },
     { id: "expenses", label: "Gastos", eyebrow: "Movimientos", icon: ICONS.expenses },
     { id: "budgets", label: "Presupuestos", eyebrow: "Planificación", icon: ICONS.budgets },
     { id: "annual", label: "Anual", eyebrow: "Reporte", icon: ICONS.annual },
     { id: "debts", label: "Deudas", eyebrow: "Obligaciones", icon: ICONS.debts },
-    { id: "cards", label: "Tarjetas", eyebrow: "Estrategia 45 Días", icon: ICONS.cards },
+    { id: "cards", label: "Tarjetas", eyebrow: "Estrategia de Plazo Máximo", icon: ICONS.cards },
     { id: "categories", label: "Categorías", eyebrow: "Organización", icon: ICONS.categories },
     { id: "savings", label: "Ahorros", eyebrow: "Patrimonio", icon: ICONS.savings },
     { id: "income", label: "Ingresos", eyebrow: "Entradas", icon: ICONS.income },
@@ -32,8 +32,35 @@
     expenseSearch: "",
     expenseCategoryFilter: "all",
     expenseMethodFilter: "all",
-    expandedAmortDebtIds: {}
+    expenseCardFilter: "all",
+    expenseDateFrom: "",
+    expenseDateTo: "",
+    expandedAmortDebtIds: {},
+    debtStrategyMode: "avalanche",
+    debtExtraMonthly: 300000,
+    globalSearchQuery: "",
+    dashTrendRange: 6,
+    dashTrendMetric: "gastos",
+    cardSimDay: new Date().getDate(),
+    cardSimAmount: 2500000,
+    cardSimRate: null,
+    cardGuideOpen: false
   };
+
+  function getEffectiveSimRate() {
+    if (state.cardSimRate !== null && Number.isFinite(Number(state.cardSimRate))) {
+      return Number(state.cardSimRate);
+    }
+    const rates = (db.savingsAccounts || [])
+      .map((a) => Number(a.annualRate || 0))
+      .filter((r) => Number.isFinite(r) && r > 0);
+    return rates.length ? Math.max(...rates) : 11;
+  }
+
+  function formatJsDateShort(dt) {
+    if (!(dt instanceof Date) || Number.isNaN(dt.getTime())) return "";
+    return `${dt.getDate()} ${C.SHORT_MONTHS[dt.getMonth()] || ""}`;
+  }
 
   function esc(str) {
     return String(str ?? "")
@@ -68,7 +95,48 @@
     wrap.appendChild(el);
     setTimeout(() => {
       if (el.parentNode) el.parentNode.removeChild(el);
-    }, 2400);
+    }, 2600);
+  }
+
+  function showUndoToast(msg, onUndo) {
+    const wrap = document.getElementById("toast-container");
+    if (!wrap) return;
+    const el = document.createElement("div");
+    el.className = "toast";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-undo-btn";
+    btn.textContent = "Deshacer";
+    let undone = false;
+    const timer = setTimeout(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 5200);
+    btn.addEventListener("click", () => {
+      if (undone) return;
+      undone = true;
+      clearTimeout(timer);
+      if (el.parentNode) el.parentNode.removeChild(el);
+      if (typeof onUndo === "function") onUndo();
+      showToast("Acción deshecha y restaurada");
+    });
+    el.appendChild(span);
+    el.appendChild(btn);
+    wrap.appendChild(el);
+  }
+
+  function openConfirmModal({ title, body, confirmLabel, onConfirm }) {
+    state.modal = {
+      type: "confirm",
+      data: {
+        title: title || "Confirmar eliminación",
+        body: body || "¿Estás seguro de realizar esta acción?",
+        confirmLabel: confirmLabel || "Sí, eliminar",
+        onConfirm
+      }
+    };
+    renderModal();
   }
 
   function applyTheme() {
@@ -85,8 +153,8 @@
     D.NativeBridge.syncTheme(isDark);
   }
 
-  function persist() {
-    D.saveDB(db);
+  function persist(opts) {
+    D.saveDB(db, opts);
   }
 
   // Generación dinámica de bandeja de recordatorios y alertas reales
@@ -198,8 +266,36 @@
       });
   }
 
+  // Deduplica gastos si el usuario presupuestó tanto categoría padre como subcategoría (evita doble conteo)
+  function getDeduplicatedBudgetSpent(ym, budgetsList) {
+    const budgets = budgetsList || getEnrichedBudgets(ym);
+    if (budgets.length === 0) return 0;
+    const monthExp = getMonthExpenses(ym);
+    const coveredIds = new Set();
+    budgets.forEach((b) => {
+      const treeIds = D.getCategoryTreeIds(db.categories, b.categoryId);
+      monthExp.forEach((e) => {
+        if (treeIds.has(Number(e.categoryId))) coveredIds.add(e.id);
+      });
+    });
+    return monthExp
+      .filter((e) => coveredIds.has(e.id))
+      .reduce((acc, e) => acc + Number(e.personalAmount ?? e.amount), 0);
+  }
+
   // Hook global para el botón físico "Atrás" de Android (MainActivity.kt)
   window.__handleAndroidBack = function () {
+    const privOverlay = document.getElementById("privacy-legal-overlay");
+    if (privOverlay) {
+      privOverlay.remove();
+      return true;
+    }
+    const cloudBackdrop = document.getElementById("cloud-modal-backdrop");
+    if (cloudBackdrop) {
+      const root = document.getElementById("modal-root");
+      if (root) root.innerHTML = "";
+      return true;
+    }
     if (state.modal) {
       state.modal = null;
       renderModal();
@@ -255,7 +351,7 @@
     `;
   }
 
-  // ==================== 1. DASHBOARD (RESUMEN) ====================
+  // ==================== 1. DASHBOARD (PANEL PRINCIPAL DINÁMICO) ====================
   function renderDashboardView() {
     const curExp = getMonthExpenses(state.month);
     const prevMonth = D.shiftMonthISO(state.month, -1);
@@ -265,9 +361,11 @@
     const totalPrevMonth = prevExp.reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
 
     const [yr, mo] = state.month.split("-").map(Number);
+    const totalDaysInMonth = D.daysInMonth(yr, mo - 1);
     const isCurrentRealMonth = state.month === D.getCurrentMonthISO();
-    const elapsedDays = isCurrentRealMonth ? Math.max(1, new Date().getDate()) : D.daysInMonth(yr, mo - 1);
+    const elapsedDays = isCurrentRealMonth ? Math.max(1, Math.min(totalDaysInMonth, new Date().getDate())) : totalDaysInMonth;
     const avgDaily = totalMonth / elapsedDays;
+    const projectedMonthClose = isCurrentRealMonth ? avgDaily * totalDaysInMonth : totalMonth;
 
     // Agrupar por categoría raíz
     const catTotalsMap = new Map();
@@ -280,21 +378,26 @@
     const catBreakdown = Array.from(catTotalsMap.values()).sort((a, b) => b.total - a.total);
     const topCat = catBreakdown[0] || null;
 
-    // Presupuestos del mes
+    // Presupuestos del mes (sin doble conteo padre + subcategoría)
     const budgets = getEnrichedBudgets(state.month);
     const totalBudgeted = budgets.reduce((s, b) => s + b.amount, 0);
-    const totalBudgetSpent = budgets.reduce((s, b) => s + b.spent, 0);
+    const totalBudgetSpent = getDeduplicatedBudgetSpent(state.month, budgets);
     const budgetPct = totalBudgeted > 0 ? Math.min(100, (totalBudgetSpent / totalBudgeted) * 100) : 0;
+    const nw = D.calcNetWorthAndHealth(db, state.month);
+    const recurringList = (db.recurringItems || []).filter((r) => r.active !== false);
+    const recurringExpTotal = recurringList.filter((r) => r.kind !== "income").reduce((s, r) => s + Number(r.amount || 0), 0);
+    const healthDashOffset = (201 - (201 * nw.healthScore) / 100).toFixed(1);
+    const healthStroke = nw.healthClass === "ok" ? "var(--strat-ok)" : (nw.healthClass === "warn" ? "var(--strat-warn)" : "var(--strat-bad)");
 
-    // Series últimos 6 meses (Tendencia + Ingresos vs Gastos)
-    const sixMonths = [];
-    for (let i = 5; i >= 0; i--) {
+    // Series últimos 12 meses (soporta 3M / 6M / 12M + Gastos / Ingresos / Balance)
+    const twelveMonths = [];
+    for (let i = 11; i >= 0; i--) {
       const ym = D.shiftMonthISO(state.month, -i);
       const mExp = getMonthExpenses(ym).reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
       const mInc = db.incomeEntries
         .filter((en) => en.date && en.date.startsWith(ym))
         .reduce((s, en) => s + Number(en.amount), 0);
-      sixMonths.push({
+      twelveMonths.push({
         month: ym,
         total: mExp,
         ingresos: mInc,
@@ -302,9 +405,33 @@
         balance: mInc - mExp
       });
     }
+    const trendRange = [3, 6, 12].includes(Number(state.dashTrendRange)) ? Number(state.dashTrendRange) : 6;
+    const trendSeries = twelveMonths.slice(-trendRange);
+    const sixMonths = twelveMonths.slice(-6);
 
-    const currentBalanceObj = sixMonths[sixMonths.length - 1];
+    // Serie diaria acumulada (Ritmo Diario vs Presupuesto)
+    const dailyMap = new Array(totalDaysInMonth + 1).fill(0);
+    curExp.forEach((e) => {
+      const d = Number(String(e.date || "").slice(8, 10));
+      if (d >= 1 && d <= totalDaysInMonth) {
+        dailyMap[d] += Number(e.personalAmount ?? e.amount);
+      }
+    });
+    const dailyPts = [];
+    let runningCum = 0;
+    for (let d = 1; d <= elapsedDays; d++) {
+      runningCum += dailyMap[d];
+      dailyPts.push({ day: d, daySpend: dailyMap[d], cum: runningCum });
+    }
+    const burnTarget = totalBudgeted > 0 ? totalBudgeted : (totalPrevMonth > 0 ? totalPrevMonth : Math.max(totalMonth, 1));
+    const idealAtElapsed = (burnTarget / totalDaysInMonth) * elapsedDays;
+    const burnOnTrack = runningCum <= idealAtElapsed * 1.05;
+
+    const currentBalanceObj = twelveMonths[twelveMonths.length - 1];
     const hasSurplus = currentBalanceObj.balance >= 0;
+    const savingsRatePct = currentBalanceObj.ingresos > 0
+      ? ((currentBalanceObj.balance / currentBalanceObj.ingresos) * 100).toFixed(1)
+      : null;
     const totalSavings = db.savingsAccounts.reduce((s, a) => s + Number(a.balance), 0);
 
     const remainingDebt = db.debts.reduce((sum, d) => {
@@ -313,15 +440,16 @@
     }, 0);
 
     const diffVsPrev = totalMonth - totalPrevMonth;
+    const diffPct = totalPrevMonth > 0 ? ((Math.abs(diffVsPrev) / totalPrevMonth) * 100).toFixed(1) : null;
     const diffLabel = totalPrevMonth > 0
-      ? `${diffVsPrev <= 0 ? "▼" : "▲"} vs. mes anterior (${fmt(totalPrevMonth)})`
+      ? `${diffVsPrev <= 0 ? "▼" : "▲"} ${diffPct}% vs. mes anterior (${fmt(totalPrevMonth)})`
       : "Sin gastos el mes anterior";
 
     return `
       <div class="page-header">
         <div>
           <p class="page-eyebrow">Panel Principal</p>
-          <h1 class="page-title">Resumen</h1>
+          <h1 class="page-title">Dashboard</h1>
         </div>
         <div class="header-controls">
           ${renderPeriodPicker()}
@@ -337,9 +465,12 @@
             <div class="mono-hero-amount tabular">${fmt(totalMonth)}</div>
             <div class="mono-hero-meta">${esc(diffLabel)}</div>
           </div>
-          <span class="mono-hero-pill ${hasSurplus ? "surplus" : "deficit"}">
-            ${hasSurplus ? `▲ Superávit +${fmt(currentBalanceObj.balance)}` : `▼ Déficit −${fmt(Math.abs(currentBalanceObj.balance))}`}
-          </span>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:5px;">
+            <span class="mono-hero-pill ${hasSurplus ? "surplus" : "deficit"}">
+              ${hasSurplus ? `▲ Superávit +${fmt(currentBalanceObj.balance)}` : `▼ Déficit −${fmt(Math.abs(currentBalanceObj.balance))}`}
+            </span>
+            ${savingsRatePct !== null ? `<span style="font-size:11px;color:var(--hero-muted);">Tasa de ahorro: ${savingsRatePct}%</span>` : ""}
+          </div>
         </div>
 
         <div class="mono-hero-strip">
@@ -354,18 +485,103 @@
             <div class="mono-hero-cell-sub">${db.savingsAccounts.length} cuentas activas</div>
           </div>
           <div class="mono-hero-cell">
-            <div class="mono-hero-cell-label">Presupuesto Mensual</div>
-            <div class="mono-hero-cell-val tabular">${totalBudgeted > 0 ? fmt(totalBudgetSpent) : "Sin tope"}</div>
+            <div class="mono-hero-cell-label">${totalBudgeted > 0 ? "Presupuesto Mensual" : "Proyección de Cierre"}</div>
+            <div class="mono-hero-cell-val tabular">${totalBudgeted > 0 ? fmt(totalBudgetSpent) : fmt(projectedMonthClose)}</div>
             <div class="mono-hero-cell-sub">
               ${totalBudgeted > 0
                 ? (totalBudgetSpent > totalBudgeted
                     ? `Excedido por ${fmt(totalBudgetSpent - totalBudgeted)}`
                     : `${(100 - budgetPct).toFixed(0)}% libre de ${fmt(totalBudgeted)}`)
-                : "Configura en Presupuestos"}
+                : `Ritmo actual a ${totalDaysInMonth} días`}
             </div>
             ${totalBudgeted > 0 ? `<div class="mono-hero-bar"><div class="mono-hero-bar-fill" style="width:${budgetPct.toFixed(1)}%;"></div></div>` : ""}
           </div>
         </div>
+      </div>
+
+      <!-- Patrimonio Neto + Puntaje de Salud Financiera (0–100) -->
+      <div class="nw-health-grid">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div class="kpi-label">Patrimonio Neto Estimado</div>
+              <div class="tabular" style="font-size:24px;font-weight:800;margin-top:4px;color:${nw.netWorth >= 0 ? "var(--text)" : "var(--danger)"};">${nw.netWorth < 0 ? "−" : ""}${fmt(Math.abs(nw.netWorth))}</div>
+              <div class="card-caption">Ahorros − Deudas vigentes − Saldo tarjetas del mes</div>
+            </div>
+            <span class="strat-badge ${nw.netWorth >= 0 ? "ok" : "warn"}">${nw.netWorth >= 0 ? "Positivo" : "En recuperación"}</span>
+          </div>
+          <div class="nw-mini-grid">
+            <div class="nw-mini-cell">
+              <div class="nw-mini-label">Activos (Ahorros)</div>
+              <div class="nw-mini-val tabular text-success">${fmt(nw.assets)}</div>
+            </div>
+            <div class="nw-mini-cell">
+              <div class="nw-mini-label">Deudas Vigentes</div>
+              <div class="nw-mini-val tabular ${nw.debtLiabilities > 0 ? "text-danger" : ""}">${nw.debtLiabilities > 0 ? "−" : ""}${fmt(nw.debtLiabilities)}</div>
+            </div>
+            <div class="nw-mini-cell">
+              <div class="nw-mini-label">Tarjetas (Mes)</div>
+              <div class="nw-mini-val tabular ${nw.cardLiabilities > 0 ? "text-warning" : ""}">${nw.cardLiabilities > 0 ? "−" : ""}${fmt(nw.cardLiabilities)}</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span class="kpi-label">Salud Financiera</span>
+            <span class="strat-badge ${nw.healthClass}">${nw.healthLabel} · ${nw.healthScore}/100</span>
+          </div>
+          <div class="health-row">
+            <svg width="74" height="74" viewBox="0 0 80 80" style="flex-shrink:0;" aria-label="Puntaje de salud financiera ${nw.healthScore} de 100">
+              <circle cx="40" cy="40" r="32" fill="none" stroke="var(--border)" stroke-width="8" />
+              <circle cx="40" cy="40" r="32" fill="none" stroke="${healthStroke}" stroke-width="8" stroke-linecap="round" stroke-dasharray="201" stroke-dashoffset="${healthDashOffset}" transform="rotate(-90 40 40)" />
+              <text x="40" y="45" text-anchor="middle" fill="var(--text)" font-size="18" font-weight="800">${nw.healthScore}</text>
+            </svg>
+            <div class="health-bars">
+              <div class="health-bar-line"><span class="text-muted">Tasa ahorro</span><strong class="tabular">${nw.savingsPts}/35</strong></div>
+              <div class="health-bar-line"><span class="text-muted">Presupuestos</span><strong class="tabular">${nw.budgetPts}/35</strong></div>
+              <div class="health-bar-line"><span class="text-muted">Endeudamiento</span><strong class="tabular">${nw.debtPts}/30</strong></div>
+            </div>
+          </div>
+          <div class="card-caption" style="margin:0;">Evaluación automática con tus cifras reales del mes.</div>
+        </div>
+      </div>
+
+      <!-- Compromisos Fijos y Suscripciones Recurrentes (1 toque) -->
+      <div class="card" style="margin-bottom:12px;">
+        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+          <div>
+            <h3 class="card-title">Compromisos Fijos y Suscripciones</h3>
+            <p class="card-caption">${recurringList.length > 0 ? `Fijos mensuales: ${fmt(recurringExpTotal)} · Registra en 1 toque cada mes` : "Agrega arriendo, internet, streaming o salario una sola vez"}</p>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" data-action="open-recurring-modal">${ICONS.plus} Nuevo recurrente</button>
+        </div>
+        ${recurringList.length === 0 ? `
+          <div style="font-size:12.5px;color:var(--text-muted);padding:4px 0 2px;">Aún no tienes pagos o ingresos fijos programados. Crea uno para registrar tus meses en 1 toque.</div>
+        ` : `
+          <div class="list-divide">
+            ${recurringList.map((r) => {
+              const applied = r.lastAppliedMonth === state.month;
+              const isInc = r.kind === "income";
+              return `
+                <div class="item-row" style="padding:8px 0;">
+                  <div style="min-width:0;">
+                    <p class="item-title">${esc(r.name)} <span class="badge badge-neutral" style="margin-left:4px;">Día ${Number(r.dayOfMonth || 1)}</span></p>
+                    <p class="item-sub">${isInc ? "Ingreso fijo mensual" : (r.paymentMethod === "card" ? "Gasto fijo · Tarjeta" : "Gasto fijo · Efectivo")}</p>
+                  </div>
+                  <div class="item-right" style="gap:6px;">
+                    <span class="tabular ${isInc ? "amount-income" : "amount-expense"}">${isInc ? "+" : ""}${fmt(r.amount)}</span>
+                    <button type="button" class="btn ${applied ? "btn-outline" : "btn-primary"} btn-sm" data-action="apply-recurring" data-id="${r.id}" ${applied ? "disabled" : ""}>
+                      ${applied ? "✓ Registrado" : "+ Registrar"}
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-icon" style="width:28px;height:28px;min-height:28px;" data-action="edit-recurring" data-id="${r.id}" aria-label="Editar recurrente">${ICONS.edit}</button>
+                    <button type="button" class="btn btn-ghost btn-icon text-danger" style="width:28px;height:28px;min-height:28px;" data-action="delete-recurring" data-id="${r.id}" aria-label="Eliminar recurrente">${ICONS.trash}</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `}
       </div>
 
       ${(() => {
@@ -426,43 +642,71 @@
             <span class="kpi-icon">${ICONS.debts}</span>
           </div>
           <div class="kpi-value tabular">${fmt(remainingDebt)}</div>
-          <div class="kpi-meta">${db.debts.length} préstamo activo</div>
+          <div class="kpi-meta">${db.debts.length} ${db.debts.length === 1 ? "préstamo activo" : "préstamos activos"}</div>
         </div>
       </div>
 
+      <!-- Fila 1 de Gráficas Dinámicas -->
       <div class="grid-charts">
         <div class="card">
-          <div class="card-header">
+          <div class="card-header" style="flex-wrap:wrap;gap:8px;">
             <div>
-              <h3 class="card-title">Tendencia de Gastos</h3>
-              <p class="card-caption">Últimos 6 meses</p>
+              <h3 class="card-title">Tendencia Dinámica de Flujo</h3>
+              <p class="card-caption">Toca un punto para inspeccionar o cambiar de mes</p>
+            </div>
+            <div class="chart-controls-row">
+              <div class="seg-group" role="group" aria-label="Métrica de tendencia">
+                <button type="button" class="seg-btn ${state.dashTrendMetric === "gastos" ? "active" : ""}" data-action="dash-metric" data-val="gastos">Gastos</button>
+                <button type="button" class="seg-btn ${state.dashTrendMetric === "ingresos" ? "active" : ""}" data-action="dash-metric" data-val="ingresos">Ingresos</button>
+                <button type="button" class="seg-btn ${state.dashTrendMetric === "balance" ? "active" : ""}" data-action="dash-metric" data-val="balance">Balance</button>
+              </div>
+              <div class="seg-group" role="group" aria-label="Rango de meses">
+                <button type="button" class="seg-btn ${trendRange === 3 ? "active" : ""}" data-action="dash-range" data-val="3">3M</button>
+                <button type="button" class="seg-btn ${trendRange === 6 ? "active" : ""}" data-action="dash-range" data-val="6">6M</button>
+                <button type="button" class="seg-btn ${trendRange === 12 ? "active" : ""}" data-action="dash-range" data-val="12">12M</button>
+              </div>
             </div>
           </div>
-          ${C.renderTrendAreaChart(sixMonths)}
+          ${C.renderDynamicTrendChart(trendSeries, { metric: state.dashTrendMetric, activeMonth: state.month, fmt })}
         </div>
 
         <div class="card">
           <div class="card-header">
             <div>
-              <h3 class="card-title">Distribución</h3>
-              <p class="card-caption">Gasto por categoría principal</p>
+              <h3 class="card-title">Distribución Interactiva</h3>
+              <p class="card-caption">Toca o pasa el cursor por cada categoría</p>
             </div>
+            <span id="dash-donut-badge" class="strat-badge mono">Todas</span>
           </div>
-          ${C.renderCategoryDonut(catBreakdown, fmt)}
+          ${C.renderInteractiveCategoryDonut(catBreakdown, fmt)}
         </div>
       </div>
 
-      <div class="card" style="margin-bottom:12px;">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">Ingresos vs Gastos</h3>
-            <p class="card-caption">Últimos 6 meses</p>
+      <!-- Fila 2 de Gráficas Dinámicas -->
+      <div class="grid-2" style="margin-bottom:12px;">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Ritmo Diario Acumulado</h3>
+              <p class="card-caption">${totalBudgeted > 0 ? "Línea sólida = gasto real · Punteada = presupuesto" : "Curva diaria acumulada vs ritmo objetivo"}</p>
+            </div>
+            ${runningCum > 0 ? `<span class="strat-badge ${burnOnTrack ? "ok" : "warn"}">${burnOnTrack ? "▼ Ritmo saludable" : "▲ Ritmo acelerado"}</span>` : ""}
           </div>
-          <span class="badge ${hasSurplus ? "badge-success" : "badge-danger"}">
-            ${hasSurplus ? "▲ Superávit este mes" : "▼ Déficit este mes"}
-          </span>
+          ${C.renderDailyBurnRateChart(dailyPts, totalBudgeted > 0 ? totalBudgeted : burnTarget, totalDaysInMonth, fmt)}
         </div>
-        ${C.renderIncomeVsExpenseBars(sixMonths)}
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Ingresos vs. Gastos</h3>
+              <p class="card-caption">Toca cada mes para ver superávit y % ahorro</p>
+            </div>
+            <span class="badge ${hasSurplus ? "badge-success" : "badge-danger"}">
+              ${hasSurplus ? "▲ Superávit este mes" : "▼ Déficit este mes"}
+            </span>
+          </div>
+          ${C.renderInteractiveIncomeVsExpenseBars(sixMonths, fmt)}
+        </div>
       </div>
 
       <div class="grid-2">
@@ -529,11 +773,19 @@
   // ==================== 2. GASTOS ====================
   function renderExpensesView() {
     const allMonth = getMonthExpenses(state.month);
-    const filtered = allMonth.filter((e) => {
+    const hasCustomDateRange = Boolean(state.expenseDateFrom || state.expenseDateTo);
+    const sourceList = hasCustomDateRange
+      ? [...db.expenses].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")) || b.id - a.id)
+      : allMonth;
+
+    const filtered = sourceList.filter((e) => {
+      if (state.expenseDateFrom && String(e.date || "") < state.expenseDateFrom) return false;
+      if (state.expenseDateTo && String(e.date || "") > state.expenseDateTo) return false;
       if (state.expenseSearch) {
         const q = state.expenseSearch.toLowerCase();
         const cat = getCategoryById(e.categoryId);
-        if (!e.description.toLowerCase().includes(q) && !cat.name.toLowerCase().includes(q)) return false;
+        const bank = String(e.bank || "").toLowerCase();
+        if (!String(e.description || "").toLowerCase().includes(q) && !cat.name.toLowerCase().includes(q) && !bank.includes(q)) return false;
       }
       if (state.expenseCategoryFilter !== "all") {
         const treeIds = D.getCategoryTreeIds(db.categories, Number(state.expenseCategoryFilter));
@@ -542,17 +794,28 @@
       if (state.expenseMethodFilter !== "all" && e.paymentMethod !== state.expenseMethodFilter) {
         return false;
       }
+      if (state.expenseCardFilter !== "all") {
+        if (String(e.creditCardId || "") !== String(state.expenseCardFilter)) return false;
+      }
       return true;
     });
 
     const filteredTotal = filtered.reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
+    const hasAnyFilter = Boolean(
+      state.expenseSearch ||
+      state.expenseCategoryFilter !== "all" ||
+      state.expenseMethodFilter !== "all" ||
+      state.expenseCardFilter !== "all" ||
+      state.expenseDateFrom ||
+      state.expenseDateTo
+    );
 
     return `
       <div class="page-header">
         <div>
           <p class="page-eyebrow">Movimientos</p>
           <h1 class="page-title">Control de Gastos</h1>
-          <p class="page-subtitle">${filtered.length} transacciones · Total personal: <strong>${fmt(filteredTotal)}</strong></p>
+          <p class="page-subtitle">${filtered.length} transacciones · Subtotal filtrado: <strong>${fmt(filteredTotal)}</strong></p>
         </div>
         <div class="header-controls">
           ${renderPeriodPicker()}
@@ -561,23 +824,34 @@
         </div>
       </div>
 
-      <div class="filter-bar">
-        <input type="search" class="input" id="exp-search-input" placeholder="Buscar por descripción o categoría..." value="${esc(state.expenseSearch)}"/>
+      <div class="filter-bar-advanced">
+        <input type="search" class="input" id="exp-search-input" placeholder="Buscar comercio, categoría o banco..." value="${esc(state.expenseSearch)}"/>
         <select class="select" id="exp-cat-filter">
           <option value="all">Todas las categorías</option>
           ${db.categories.map((c) => `<option value="${c.id}" ${String(state.expenseCategoryFilter) === String(c.id) ? "selected" : ""}>${c.parentId ? "↳ " : ""}${esc(c.name)}</option>`).join("")}
         </select>
-        <select class="select" id="exp-method-filter" style="max-width:180px;">
+        <select class="select" id="exp-method-filter">
           <option value="all" ${state.expenseMethodFilter === "all" ? "selected" : ""}>Todos los medios</option>
           <option value="cash" ${state.expenseMethodFilter === "cash" ? "selected" : ""}>Efectivo / Débito</option>
           <option value="card" ${state.expenseMethodFilter === "card" ? "selected" : ""}>Tarjeta de crédito</option>
         </select>
+        <select class="select" id="exp-card-filter">
+          <option value="all">Todas las tarjetas</option>
+          ${db.creditCards.map((c) => `<option value="${c.id}" ${String(state.expenseCardFilter) === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="filter-bar-dates">
+        <span class="text-xs text-muted">Rango de fechas:</span>
+        <input type="date" class="input" id="exp-date-from" value="${esc(state.expenseDateFrom)}" style="width:auto;min-height:34px;padding:4px 8px;font-size:12px;" aria-label="Fecha desde"/>
+        <span class="text-xs text-muted">a</span>
+        <input type="date" class="input" id="exp-date-to" value="${esc(state.expenseDateTo)}" style="width:auto;min-height:34px;padding:4px 8px;font-size:12px;" aria-label="Fecha hasta"/>
+        ${hasAnyFilter ? `<button type="button" class="btn btn-ghost btn-sm" data-action="clear-exp-filters">Limpiar filtros</button>` : ""}
       </div>
 
       <div class="card">
         ${filtered.length === 0 ? `
           <div class="empty-state">
-            <p>No se encontraron gastos con estos filtros en ${esc(formatMonthLabel(state.month))}.</p>
+            <p>No se encontraron gastos con estos filtros${hasCustomDateRange ? " en el rango seleccionado" : ` en ${esc(formatMonthLabel(state.month))}`}.</p>
             <button type="button" class="btn btn-primary btn-sm" data-action="open-expense-modal">${ICONS.plus} Registrar gasto</button>
           </div>
         ` : `
@@ -586,6 +860,10 @@
               const cat = getCategoryById(e.categoryId);
               const sharedNote = e.personalAmount != null && Number(e.personalAmount) !== Number(e.amount)
                 ? `<span class="badge badge-neutral">Total factura: ${fmt(e.amount)}</span>`
+                : "";
+              const instCount = Math.max(1, Number(e.installments || 1));
+              const instBadge = e.paymentMethod === "card" && instCount > 1
+                ? `<span class="badge badge-warning">${instCount} cuotas (${fmt(e.amount / instCount)}/mes)</span>`
                 : "";
               const autoBadge = e.sourceTag ? ` <span class="auto-tag">${ICONS.zap} ${esc(e.sourceTag)}</span>` : "";
               return `
@@ -598,6 +876,7 @@
                         <span>${esc(cat.name)}</span> ·
                         <span>${formatDateShort(e.date)}</span> ·
                         <span>${e.paymentMethod === "card" ? `💳 ${esc(e.bank || "Tarjeta")}` : "💵 Efectivo"}</span>
+                        ${instBadge}
                         ${sharedNote}
                       </p>
                     </div>
@@ -620,12 +899,12 @@
   function renderBudgetsView() {
     const budgets = getEnrichedBudgets(state.month);
     const totalLimit = budgets.reduce((s, b) => s + b.amount, 0);
-    const totalBudgetSpent = budgets.reduce((s, b) => s + b.spent, 0);
+    // Deduplicado: evita contar doble si existe presupuesto en categoría padre y subcategoría
+    const totalBudgetSpent = getDeduplicatedBudgetSpent(state.month, budgets);
     const monthExp = getMonthExpenses(state.month);
     const totalMonthSpent = monthExp.reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
-    const overallPct = totalLimit > 0 ? (totalMonthSpent / totalLimit) * 100 : 0;
-    const prevMonth = D.shiftMonthISO(state.month, -1);
-    const prevBudgets = db.budgets.filter((b) => b.month === prevMonth);
+    const unbudgetedSpent = Math.max(0, totalMonthSpent - totalBudgetSpent);
+    const overallPct = totalLimit > 0 ? (totalBudgetSpent / totalLimit) * 100 : 0;
 
     // Gasto real por categoría principal en el mes activo (para presupuestar en 1 toque)
     const budgetedCatIds = new Set(budgets.map((b) => Number(b.categoryId)));
@@ -647,10 +926,10 @@
 
     const progressStatusText =
       totalLimit === 0
-        ? "Sin presupuesto definido para este mes; la barra necesita un presupuesto para medir el avance."
+        ? "Sin presupuesto definido para este mes; crea al menos uno para medir tu avance."
         : totalBudgetSpent > totalLimit
-          ? `Presupuesto excedido por ${fmt(totalBudgetSpent - totalLimit)} · Solo se descuentan gastos de categorías presupuestadas`
-          : `Disponible en el presupuesto: ${fmt(totalLimit - totalBudgetSpent)} · Los gastos sin presupuesto no reducen este saldo`;
+          ? `Presupuesto excedido por ${fmt(totalBudgetSpent - totalLimit)}${unbudgetedSpent > 0 ? ` · Además hay ${fmt(unbudgetedSpent)} sin presupuesto asignado` : ""}`
+          : `Disponible en categorías presupuestadas: ${fmt(totalLimit - totalBudgetSpent)}${unbudgetedSpent > 0 ? ` · Gastos fuera de presupuesto: ${fmt(unbudgetedSpent)}` : ""}`;
 
     return `
       <div class="page-header">
@@ -669,18 +948,19 @@
       <div class="card budget-progress-banner">
         <div class="card-header" style="margin-bottom:10px;">
           <div>
-            <h3 class="card-title" style="text-transform:capitalize;">Progreso de gastos · ${esc(formatMonthLabel(state.month))}</h3>
+            <h3 class="card-title" style="text-transform:capitalize;">Ejecución del presupuesto · ${esc(formatMonthLabel(state.month))}</h3>
           </div>
+          ${totalLimit > 0 ? `<span class="badge ${totalBudgetSpent > totalLimit ? "badge-danger" : overallPct >= 80 ? "badge-warning" : "badge-success"}">${overallPct.toFixed(0)}% usado</span>` : ""}
         </div>
         <div style="display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px;">
-          <span class="text-muted" style="font-size:13px;">Todos los gastos del mes</span>
+          <span class="text-muted" style="font-size:13px;">Ejecutado en categorías presupuestadas</span>
           <span class="tabular" style="font-size:15px;font-weight:800;color:var(--text);">
-            ${fmt(totalMonthSpent)}
+            ${fmt(totalLimit > 0 ? totalBudgetSpent : totalMonthSpent)}
             ${totalLimit > 0 ? `<span style="font-weight:500;color:var(--text-muted);font-size:13px;"> / ${fmt(totalLimit)} presupuestados</span>` : ""}
           </span>
         </div>
         <div class="progress-track" style="height:10px;margin-bottom:8px;">
-          <div class="progress-fill" style="width:${Math.min(100, overallPct).toFixed(1)}%;background:${totalLimit > 0 && totalMonthSpent > totalLimit ? "var(--text-muted)" : overallPct >= 80 ? "var(--text-secondary)" : "var(--accent)"};"></div>
+          <div class="progress-fill" style="width:${Math.min(100, overallPct).toFixed(1)}%;background:${totalLimit > 0 && totalBudgetSpent > totalLimit ? "var(--danger)" : overallPct >= 80 ? "var(--warning)" : "var(--accent)"};"></div>
         </div>
         <p style="margin:0;font-size:12px;color:var(--text-muted);">${progressStatusText}</p>
       </div>
@@ -777,31 +1057,45 @@
     const monthsData = [];
 
     for (let m = 1; m <= 12; m++) {
-      const ym = `${yr}-${ String(m).padStart(2, "0") }`;
-      const prevYm = `${prevYr}-${ String(m).padStart(2, "0") }`;
+      const ym = `${yr}-${String(m).padStart(2, "0")}`;
+      const prevYm = `${prevYr}-${String(m).padStart(2, "0")}`;
       const mExps = getMonthExpenses(ym);
       const pExps = getMonthExpenses(prevYm);
+      const mIncs = (db.incomeEntries || []).filter((en) => en.date && String(en.date).startsWith(ym));
       const total = mExps.reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
       const prevTotal = pExps.reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
+      const incomeTotal = mIncs.reduce((s, en) => s + Number(en.amount || 0), 0);
+      const net = incomeTotal - total;
+      const savRate = incomeTotal > 0 ? (net / incomeTotal) * 100 : null;
       monthsData.push({
         monthNum: m,
+        ym,
         name: new Date(yr, m - 1, 1).toLocaleDateString("es-CO", { month: "long" }),
         total,
         prevTotal,
+        incomeTotal,
+        net,
+        savRate,
         count: mExps.length
       });
     }
 
     const yearTotal = monthsData.reduce((s, m) => s + m.total, 0);
+    const yearIncome = monthsData.reduce((s, m) => s + m.incomeTotal, 0);
+    const yearNet = yearIncome - yearTotal;
+    const yearSavRate = yearIncome > 0 ? ((yearNet / yearIncome) * 100).toFixed(1) : null;
     const prevYearTotal = monthsData.reduce((s, m) => s + m.prevTotal, 0);
     const yearCount = monthsData.reduce((s, m) => s + m.count, 0);
+    const activeMonthsCount = monthsData.filter((m) => m.total > 0 || m.incomeTotal > 0).length;
+    const activeAvgMonthly = activeMonthsCount > 0 ? yearTotal / activeMonthsCount : 0;
     const topMonth = [...monthsData].sort((a, b) => b.total - a.total)[0];
 
     return `
       <div class="page-header">
         <div>
-          <p class="page-eyebrow">Reporte</p>
+          <p class="page-eyebrow">Reporte Anual Completo</p>
           <h1 class="page-title">Resumen Anual ${yr}</h1>
+          <p class="page-subtitle">Ingresos, gastos, ahorro neto y comparativa vs. ${prevYr}</p>
         </div>
         <div class="header-controls">
           <div class="period-picker">
@@ -809,29 +1103,31 @@
             <span class="period-label" style="min-width:74px;">${yr}</span>
             <button type="button" data-action="next-year">${ICONS.chevRight}</button>
           </div>
+          <button type="button" class="btn btn-outline btn-sm" data-action="export-annual-csv">${ICONS.download} Excel (.csv)</button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="print-annual-pdf">Imprimir / PDF</button>
         </div>
       </div>
 
       <div class="grid-kpis">
         <div class="kpi-card">
-          <span class="kpi-label">Total del Año</span>
+          <span class="kpi-label">Ingresos ${yr}</span>
+          <div class="kpi-value tabular text-success">${fmt(yearIncome)}</div>
+          <div class="kpi-meta">${activeMonthsCount} ${activeMonthsCount === 1 ? "mes activo" : "meses activos"}</div>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Gastos ${yr}</span>
           <div class="kpi-value tabular">${fmt(yearTotal)}</div>
-          <div class="kpi-meta">${yearCount} transacciones</div>
+          <div class="kpi-meta">${yearCount} movimientos · ${prevYr}: ${fmt(prevYearTotal)}</div>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Promedio Mensual</span>
-          <div class="kpi-value tabular">${fmt(yearTotal / 12)}</div>
-          <div class="kpi-meta">Base 12 meses</div>
+          <span class="kpi-label">Ahorro Neto ${yr}</span>
+          <div class="kpi-value tabular ${yearNet >= 0 ? "text-success" : "text-danger"}">${yearNet >= 0 ? "+" : "−"}${fmt(Math.abs(yearNet))}</div>
+          <div class="kpi-meta">${yearSavRate !== null ? `Tasa ahorro anual: ${yearSavRate}%` : "Registra ingresos para tasa %"}</div>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Mes Más Alto</span>
-          <div class="kpi-value" style="text-transform:capitalize;font-size:18px;">${topMonth && topMonth.total > 0 ? esc(topMonth.name) : "—"}</div>
-          <div class="kpi-meta tabular">${topMonth ? fmt(topMonth.total) : fmt(0)}</div>
-        </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Total ${prevYr}</span>
-          <div class="kpi-value tabular">${fmt(prevYearTotal)}</div>
-          <div class="kpi-meta">Comparativa anual</div>
+          <span class="kpi-label">Promedio Mensual Real</span>
+          <div class="kpi-value tabular">${fmt(activeAvgMonthly)}</div>
+          <div class="kpi-meta">${activeMonthsCount > 0 ? `Base ${activeMonthsCount} ${activeMonthsCount === 1 ? "mes" : "meses"} con actividad` : "Sin actividad aún"}${topMonth && topMonth.total > 0 ? ` · Pico: ${esc(topMonth.name)}` : ""}</div>
         </div>
       </div>
 
@@ -844,17 +1140,18 @@
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Desglose por Mes</h3>
+          <h3 class="card-title">Desglose Mensual Completo (${yr})</h3>
         </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
                 <th>Mes</th>
-                <th class="text-right">${yr}</th>
-                <th class="text-right">${prevYr}</th>
-                <th class="text-right">Variación</th>
-                <th class="text-right">Gastos</th>
+                <th class="text-right">Ingresos</th>
+                <th class="text-right">Gastos ${yr}</th>
+                <th class="text-right">Balance</th>
+                <th class="text-right">Ahorro %</th>
+                <th class="text-right">vs ${prevYr}</th>
               </tr>
             </thead>
             <tbody>
@@ -863,12 +1160,13 @@
                 return `
                   <tr>
                     <td style="text-transform:capitalize;font-weight:600;">${esc(m.name)}</td>
-                    <td class="text-right tabular" style="font-weight:700;">${fmt(m.total)}</td>
-                    <td class="text-right tabular text-muted">${fmt(m.prevTotal)}</td>
+                    <td class="text-right tabular text-success">${m.incomeTotal > 0 ? fmt(m.incomeTotal) : "—"}</td>
+                    <td class="text-right tabular" style="font-weight:700;">${m.total > 0 ? fmt(m.total) : "—"}</td>
+                    <td class="text-right tabular ${m.net >= 0 ? "text-success" : "text-danger"}">${(m.incomeTotal > 0 || m.total > 0) ? `${m.net >= 0 ? "+" : "−"}${fmt(Math.abs(m.net))}` : "—"}</td>
+                    <td class="text-right tabular text-muted">${m.savRate !== null ? `${m.savRate.toFixed(0)}%` : "—"}</td>
                     <td class="text-right tabular ${pct == null ? "text-muted" : pct > 0 ? "text-danger" : "text-success"}">
                       ${pct == null ? "—" : `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`}
                     </td>
-                    <td class="text-right tabular text-muted">${m.count || "—"}</td>
                   </tr>
                 `;
               }).join("")}
@@ -890,13 +1188,16 @@
 
     const totalRemaining = enriched.reduce((s, x) => s + x.stats.remainingBalance, 0);
     const totalMonthlyCuota = enriched.filter((x) => !x.stats.isPaidOff).reduce((s, x) => s + x.stats.cuota, 0);
+    const stratMode = state.debtStrategyMode === "snowball" ? "snowball" : "avalanche";
+    const extraMo = Math.max(0, Number(state.debtExtraMonthly || 0));
+    const strat = D.simulateDebtPayoffStrategy(db.debts, db.debtPayments, extraMo, stratMode);
 
     return `
       <div class="page-header">
         <div>
-          <p class="page-eyebrow">Obligaciones</p>
+          <p class="page-eyebrow">Obligaciones y Estrategia</p>
           <h1 class="page-title">Deudas y Préstamos</h1>
-          <p class="page-subtitle">Registra pagos y consulta tu tabla de amortización francesa</p>
+          <p class="page-subtitle">Abonos exactos a capital, tabla francesa y estrategia Avalancha vs. Bola de Nieve</p>
         </div>
         <div class="header-controls">
           <button type="button" class="btn btn-primary" data-action="open-debt-modal">${ICONS.plus} Nuevo Préstamo</button>
@@ -905,7 +1206,7 @@
 
       <div class="grid-kpis-3">
         <div class="kpi-card">
-          <span class="kpi-label">Saldo Pendiente</span>
+          <span class="kpi-label">Saldo Pendiente Real</span>
           <div class="kpi-value tabular">${fmt(totalRemaining)}</div>
           <div class="kpi-meta">${enriched.length} préstamos</div>
         </div>
@@ -920,6 +1221,58 @@
           <div class="kpi-meta">Pagos históricos</div>
         </div>
       </div>
+
+      ${strat.ordered.length > 0 ? `
+        <div class="debt-strat-panel">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div class="kpi-label">Estrategia Experta de Cancelación</div>
+              <h3 class="card-title" style="margin-top:2px;">Avalancha vs. Bola de Nieve + Simulador de Abono Extra</h3>
+            </div>
+            <div class="seg-group" role="group" aria-label="Método de pago de deudas">
+              <button type="button" class="seg-btn ${stratMode === "avalanche" ? "active" : ""}" data-action="debt-strategy-mode" data-val="avalanche">Avalancha (Menor interés)</button>
+              <button type="button" class="seg-btn ${stratMode === "snowball" ? "active" : ""}" data-action="debt-strategy-mode" data-val="snowball">Bola de Nieve (Más rápida)</button>
+            </div>
+          </div>
+
+          <div class="debt-sim-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;margin-bottom:6px;gap:8px;">
+              <label for="debt-extra-slider" style="font-weight:700;">Abono extraordinario mensual a capital:</label>
+              <strong id="debt-extra-val" class="tabular">${fmt(extraMo)} / mes</strong>
+            </div>
+            <input type="range" id="debt-extra-slider" min="0" max="2000000" step="50000" value="${extraMo}" style="width:100%;accent-color:var(--accent);" aria-label="Abono extra mensual"/>
+            <div class="debt-sim-kpis">
+              <div class="debt-sim-kpi">
+                <div class="nw-mini-label">Intereses que ahorras</div>
+                <div id="debt-sim-int" class="nw-mini-val tabular text-success">${fmt(strat.interestSaved)}</div>
+              </div>
+              <div class="debt-sim-kpi">
+                <div class="nw-mini-label">Tiempo ahorrado</div>
+                <div id="debt-sim-mo" class="nw-mini-val tabular">${strat.monthsSaved > 0 ? `${strat.monthsSaved} ${strat.monthsSaved === 1 ? "mes" : "meses"} antes` : `${strat.monthsWithExtra} meses totales`}</div>
+              </div>
+              <div class="debt-sim-kpi">
+                <div class="nw-mini-label">Prioridad #1 recomendada</div>
+                <div id="debt-sim-top" class="nw-mini-val" style="font-size:13px;">${strat.topDebt ? `${esc(strat.topDebt.name)} (${strat.topDebt.monthlyRate}%)` : "—"}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="list-divide" style="margin-top:10px;">
+            ${strat.ordered.map((it) => `
+              <div class="item-row" style="padding:8px 0;">
+                <div class="item-left">
+                  <span class="cat-dot">#${it.priority}</span>
+                  <div>
+                    <div class="item-title">${esc(it.name)} <span class="badge badge-neutral">${it.monthlyRate}% mensual</span></div>
+                    <div class="item-sub">Cuota ${fmt(it.cuota)}${it.priority === 1 && extraMo > 0 ? ` + ${fmt(extraMo)} extra` : ""} · Libre en ~${it.payoffMonth} ${it.payoffMonth === 1 ? "mes" : "meses"}</div>
+                  </div>
+                </div>
+                <strong class="tabular">${fmt(it.balance)}</strong>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : ""}
 
       ${enriched.length === 0 ? `
         <div class="card empty-state">
@@ -938,6 +1291,7 @@
                       <h3 style="margin:0;font-size:17px;font-weight:800;">${esc(debt.name)}</h3>
                       ${stats.isPaidOff ? `<span class="badge badge-success">${ICONS.check} Saldada</span>` : ""}
                       <span class="badge badge-neutral">${debt.monthlyRate}% mensual · ${debt.termMonths} meses</span>
+                      ${stats.interestSaved > 1000 ? `<span class="badge badge-success">Ahorro intereses: ${fmt(stats.interestSaved)}</span>` : ""}
                     </div>
                     ${debt.description ? `<p class="card-caption">${esc(debt.description)}</p>` : ""}
                   </div>
@@ -958,20 +1312,20 @@
                     <div class="tabular text-primary" style="font-weight:800;margin-top:3px;">${fmt(stats.cuota)}</div>
                   </div>
                   <div style="background:var(--bg-subtle);padding:10px;border-radius:10px;">
-                    <div class="kpi-label">Saldo Actual</div>
+                    <div class="kpi-label">Saldo Real</div>
                     <div class="tabular" style="font-weight:800;margin-top:3px;">${fmt(stats.remainingBalance)}</div>
                   </div>
                   <div style="background:var(--bg-subtle);padding:10px;border-radius:10px;">
-                    <div class="kpi-label">Total Intereses</div>
-                    <div class="tabular text-warning" style="font-weight:800;margin-top:3px;">${fmt(stats.totalInterest)}</div>
+                    <div class="kpi-label">Meses Restantes</div>
+                    <div class="tabular text-warning" style="font-weight:800;margin-top:3px;">${stats.isPaidOff ? "0 (Saldada)" : `${stats.remainingMonths} meses`}</div>
                   </div>
                 </div>
 
                 <div class="progress-track" style="margin-bottom:6px;">
                   <div class="progress-fill" style="width:${stats.pct.toFixed(1)}%;background:var(--accent);"></div>
                 </div>
-                <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--text-secondary);">
-                  <span>Cuotas cubiertas: <strong>${stats.coveredPeriods} de ${debt.termMonths}</strong> · Pagado: ${fmt(stats.paidTotal)}</span>
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--text-secondary);flex-wrap:wrap;gap:6px;">
+                  <span>Capital pagado: <strong>${stats.pct.toFixed(1)}%</strong> · Total abonado: ${fmt(stats.paidTotal)}</span>
                   <button type="button" class="btn btn-ghost btn-sm" data-action="toggle-amort" data-id="${debt.id}">
                     ${showTable ? "Ocultar amortización ▲" : "Ver tabla de amortización ▼"}
                   </button>
@@ -981,12 +1335,13 @@
                   <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;">
                     <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:6px;">PAGOS REGISTRADOS (${payments.length})</div>
                     <div class="list-divide">
-                      ${payments.slice(0, 5).map((p) => `
+                      ${payments.slice(0, 8).map((p) => `
                         <div class="item-row" style="padding:7px 0;">
                           <span style="font-size:13px;">${formatDateShort(p.paymentDate)} ${p.notes ? `· <span class="text-muted">${esc(p.notes)}</span>` : ""}</span>
-                          <span style="display:inline-flex;align-items:center;gap:6px;">
+                          <span style="display:inline-flex;align-items:center;gap:4px;">
                             <strong class="tabular text-success">${fmt(p.amount)}</strong>
-                            <button type="button" class="btn btn-ghost btn-icon text-danger" style="width:28px;height:28px;min-height:28px;" data-action="delete-debt-payment" data-id="${p.id}">${ICONS.trash}</button>
+                            <button type="button" class="btn btn-ghost btn-icon" style="width:28px;height:28px;min-height:28px;" data-action="edit-debt-payment" data-id="${p.id}" aria-label="Editar abono">${ICONS.edit}</button>
+                            <button type="button" class="btn btn-ghost btn-icon text-danger" style="width:28px;height:28px;min-height:28px;" data-action="delete-debt-payment" data-id="${p.id}" aria-label="Eliminar abono">${ICONS.trash}</button>
                           </span>
                         </div>
                       `).join("")}
@@ -1030,20 +1385,82 @@
     `;
   }
 
-  // ==================== 6. TARJETAS DE CRÉDITO Y ESTRATEGIA 45 DÍAS ====================
+  // ==================== 6. TARJETAS DE CRÉDITO — ESTRATEGIA EXPERTO 40 AÑOS ====================
   function renderCardsView() {
     const curMonthExp = getMonthExpenses(state.month);
     const [yr, mo] = state.month.split("-").map(Number);
     const totalDays = D.daysInMonth(yr, mo - 1);
     const firstDowMonday0 = (new Date(yr, mo - 1, 1).getDay() + 6) % 7;
     const todayISO = D.getTodayISO();
+    const simDay = Math.min(totalDays, Math.max(1, Number(state.cardSimDay) || new Date().getDate()));
+    state.cardSimDay = simDay;
+    const simRate = getEffectiveSimRate();
+    const simAmount = Math.max(0, Number(state.cardSimAmount || 0));
+    const monthNameCap = formatMonthLabel(state.month);
+
+    if (db.creditCards.length === 0) {
+      return `
+        <div class="page-header">
+          <div>
+            <p class="page-eyebrow">Estrategia Bancaria · Máximo Plazo a 0% Interés</p>
+            <h1 class="page-title">Tarjetas de Crédito</h1>
+            <p class="page-subtitle">Motor de arbitraje de plazos: elige siempre la tarjeta que te da entre 38 y 50 días gratis a 1 cuota</p>
+          </div>
+          <div class="header-controls">
+            ${renderPeriodPicker()}
+            <button type="button" class="btn btn-primary" data-action="open-card-modal">${ICONS.plus} Nueva Tarjeta</button>
+          </div>
+        </div>
+        <div class="card empty-state">
+          <p>Agrega tus tarjetas (con día de corte y fecha límite de pago) para activar el asesor de máximo plazo, el simulador de liquidez y el calendario estratégico.</p>
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-card-modal">${ICONS.plus} Agregar tarjeta</button>
+        </div>
+      `;
+    }
+
+    const portfolio = D.analyzeCardPortfolio(db.creditCards, yr, mo - 1, simDay);
+    const { best, worst, gainDays, soonCutoff, evals, dayWinners, avgDays, weakDays, score, maxGap, tightPair, recommendedCutoffDay, sortedCutoffs } = portfolio;
+    const arb = D.calcFloatArbitrage(simAmount, best.freeDays, simRate);
+
+    const advBadgeCls = best.freeDays >= 40 ? "ok" : (best.freeDays >= 30 ? "warn" : "bad");
+    const advBadgeTxt = best.freeDays >= 40
+      ? "★ VENTANA ÓPTIMA DE LIQUIDEZ"
+      : (best.freeDays >= 30 ? "● PLAZO MODERADO DISPONIBLE" : "⚠ ZONA ROJA · CONVIENE APLAZAR");
+
+    let waitTipHtml = "";
+    if (soonCutoff) {
+      const targetDay = ((simDay - 1 + soonCutoff.waitDaysNeeded) % totalDays) + 1;
+      waitTipHtml = `<strong>💡 Jugada Maestra de Espera:</strong> Si tu compra puede esperar <strong>${soonCutoff.waitDaysNeeded} ${soonCutoff.waitDaysNeeded === 1 ? "día" : "días"}</strong> (al día ${targetDay}), con <strong>${esc(soonCutoff.card.name)}</strong> pasas de ${best.freeDays} días a <strong>${soonCutoff.maxCycleDays} días gratis (+${soonCutoff.maxCycleDays - best.freeDays} días)</strong>.`;
+    } else if (best.isCutoffTrap) {
+      waitTipHtml = `<strong>⚠ Alerta de Día de Corte:</strong> Esta tarjeta está a ${best.daysToCutoff} ${best.daysToCutoff === 1 ? "día" : "días"} del corte; si aplazas compras grandes hasta el día siguiente al corte (día ${best.card.cutoffDay}), saltas un ciclo completo.`;
+    } else {
+      waitTipHtml = `<strong>✓ Ejecución recomendada:</strong> Compra a <strong>1 cuota</strong> con ${esc(best.card.name)}, aparta el monto en tu cuenta rentable y programa el pago el <strong>${formatJsDateShort(best.paymentBufferDate)}</strong> (T−2 días hábiles).`;
+    }
+
+    const diagScoreCls = score >= 85 ? "ok" : (score >= 65 ? "warn" : "bad");
+    const diagScoreLbl = score >= 85 ? "Óptimo" : (score >= 65 ? "Mejorable" : "Solapado");
+
+    const diagInsights = [];
+    if (db.creditCards.length === 1) {
+      const only = sortedCutoffs[0];
+      const idealSecond = ((Number(only.cutoffDay) + 14) % 28) + 1;
+      diagInsights.push(`<div class="diag-box"><strong>Solo 1 tarjeta registrada:</strong> Tu plazo varía entre <strong>${Math.min(...dayWinners.map((w) => w.freeDays))}</strong> y <strong>${Math.max(...dayWinners.map((w) => w.freeDays))} días</strong> según la fecha del mes (${weakDays.length} días bajo 30d).</div>`);
+      diagInsights.push(`<div class="diag-box ok"><strong>✦ Consejo del Experto:</strong> Si en el futuro sumas una segunda tarjeta con corte cerca del <strong>día ${idealSecond}</strong> (15 días separada de tu corte día ${only.cutoffDay}), eliminarás las zonas rojas todo el mes.</div>`);
+    } else if (tightPair) {
+      diagInsights.push(`<div class="diag-box bad"><strong>⚠ Cortes solapados:</strong> ${esc(tightPair.a.name)} (día ${tightPair.a.cutoffDay}) y ${esc(tightPair.b.name)} (día ${tightPair.b.cutoffDay}) están a solo <strong>${tightPair.diff} días</strong>. Esto te deja <strong>${weakDays.length} días del mes</strong> con menos de 30 días de plazo.</div>`);
+      diagInsights.push(`<div class="diag-box"><strong>✦ Recomendación del Experto:</strong> Solicita al banco cambiar el corte de <strong>${esc(tightPair.b.name)}</strong> hacia el <strong>día ${recommendedCutoffDay}</strong> para espaciar tu escalera de cortes y superar los 40 días de plazo promedio.</div>`);
+    } else {
+      const postCutDays = sortedCutoffs.map((c) => (Number(c.cutoffDay) % totalDays) + 1).join(", ");
+      diagInsights.push(`<div class="diag-box ok"><strong>✓ Escalera equilibrada:</strong> Tus ${db.creditCards.length} tarjetas están espaciadas con brecha máxima de <strong>${maxGap} días</strong>. Cobertura promedio de <strong>${avgDays.toFixed(1)} días gratis</strong> (${weakDays.length} días bajo 30d).</div>`);
+      diagInsights.push(`<div class="diag-box"><strong>✦ Estrategia de rotación:</strong> Cambia de tarjeta el día siguiente a cada corte (días <strong>${postCutDays}</strong>) para mantener siempre el máximo plazo a 0% interés.</div>`);
+    }
 
     return `
       <div class="page-header">
         <div>
-          <p class="page-eyebrow">Estrategia 45 Días</p>
+          <p class="page-eyebrow">Estrategia Bancaria · Máximo Plazo a 0% Interés</p>
           <h1 class="page-title">Tarjetas de Crédito</h1>
-          <p class="page-subtitle">Gestiona tus cortes, pagos y ventana óptima de compras a 0% interés</p>
+          <p class="page-subtitle">Motor de arbitraje de plazos: elige siempre la tarjeta que te da entre 38 y 50 días gratis a 1 cuota</p>
         </div>
         <div class="header-controls">
           ${renderPeriodPicker()}
@@ -1051,86 +1468,254 @@
         </div>
       </div>
 
-      ${db.creditCards.length === 0 ? `
-        <div class="card empty-state">
-          <p>Agrega tus tarjetas para ver el calendario de pagos y la estrategia de 45 días.</p>
-          <button type="button" class="btn btn-primary btn-sm" data-action="open-card-modal">${ICONS.plus} Agregar tarjeta</button>
+      <!-- 1. ASESOR EN TIEMPO REAL + SIMULADOR DE COMPRA Y FLOAT -->
+      <div class="cc-strat-hero">
+        <div style="min-width:0;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="strat-badge ${advBadgeCls}">${advBadgeTxt}</span>
+            <span style="font-size:11.5px;color:var(--hero-muted);">Compra planeada: Día ${simDay} · ${esc(monthNameCap)}</span>
+          </div>
+          <h2 class="cc-strat-headline">Usa ${esc(best.card.name)} → ${best.freeDays} días a 0% interés</h2>
+          <p class="cc-strat-sub">
+            Corta el <strong>${formatJsDateShort(best.stmtCutoffDate)}</strong> y pagas hasta el <strong>${formatJsDateShort(best.payDate)}</strong>${gainDays > 0 ? ` — ganas <strong>+${gainDays} días adicionales de plazo</strong> frente a ${esc(worst.card.name)} (${worst.freeDays}d).` : "."}
+          </p>
+          <div class="cc-wait-tip">${waitTipHtml}</div>
         </div>
-      ` : `
-        <div class="grid-2">
-          ${db.creditCards.map((card) => {
-            const cyc = D.calcCardCycle(card, new Date());
-            const spentThisMonth = curMonthExp
-              .filter((e) => Number(e.creditCardId) === Number(card.id))
-              .reduce((s, e) => s + Number(e.amount), 0);
-            const cardColor = card.color || D.CARD_COLORS[0].value;
-            return `
-              <div class="cc-plastic" style="--card-bg:${esc(cardColor)};">
-                <div style="display:flex;justify-content:space-between;align-items:flex-start;">
-                  <div>
-                    <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;opacity:0.88;">${esc(card.bank)}</div>
-                    <div style="font-size:19px;font-weight:800;margin-top:2px;">${esc(card.name)}</div>
-                  </div>
-                  <div style="display:flex;gap:4px;">
-                    <button type="button" class="btn btn-icon" style="background:rgba(255,255,255,0.18);color:#fff;width:32px;height:32px;min-height:32px;" data-action="edit-card" data-id="${card.id}">${ICONS.edit}</button>
-                    <button type="button" class="btn btn-icon" style="background:rgba(255,255,255,0.18);color:#fff;width:32px;height:32px;min-height:32px;" data-action="delete-card" data-id="${card.id}">${ICONS.trash}</button>
-                  </div>
-                </div>
 
-                <div class="cc-metrics">
-                  <div class="cc-metric-box">
-                    <div class="cc-metric-label">Corte</div>
-                    <div class="cc-metric-val">Día ${card.cutoffDay}</div>
-                  </div>
-                  <div class="cc-metric-box">
-                    <div class="cc-metric-label">Pago (${cyc.cycleLabel})</div>
-                    <div class="cc-metric-val">Día ${card.paymentDay}</div>
-                  </div>
-                  <div class="cc-metric-box">
-                    <div class="cc-metric-label">Gasto del mes</div>
-                    <div class="cc-metric-val tabular">${fmt(spentThisMonth)}</div>
-                  </div>
-                </div>
+        <div class="cc-sim-panel">
+          <div class="cc-sim-title">Simulador de Compra y Float</div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+              <span style="color:#b4b4be;">Día planeado de compra</span>
+              <strong id="card-sim-day-val" class="tabular">Día ${simDay}</strong>
+            </div>
+            <input type="range" id="card-sim-day" min="1" max="${totalDays}" value="${simDay}" class="cc-sim-slider" aria-label="Día planeado de compra" />
+          </div>
+          <div class="cc-sim-grid">
+            <div>
+              <label for="card-sim-amount" style="display:block;font-size:10.5px;color:#8e8e98;margin-bottom:3px;">Monto compra</label>
+              <input type="number" id="card-sim-amount" value="${simAmount}" step="100000" min="0" class="cc-sim-input tabular" />
+            </div>
+            <div>
+              <label for="card-sim-rate" style="display:block;font-size:10.5px;color:#8e8e98;margin-bottom:3px;">Cuenta rentable (% E.A.)</label>
+              <input type="number" id="card-sim-rate" value="${simRate}" step="0.5" min="0" max="30" class="cc-sim-input tabular" />
+            </div>
+          </div>
+          <div class="cc-sim-profit-row">
+            <span style="color:#a1a1aa;">Ganancia por liquidez (float):</span>
+            <strong id="card-sim-profit-val" class="tabular" style="color:var(--strat-ok);font-size:14px;">+${fmt(arb.floatProfit)}</strong>
+          </div>
+          <div id="card-sim-installment-warn" style="font-size:11px;color:#8e8e98;margin-top:4px;line-height:1.4;">
+            A 1 cuota pagando total = ${fmt(0)} interés · A 12 cuotas (~26% E.A.) pagarías ${fmt(arb.lostInterest12)} al banco.
+          </div>
+        </div>
+      </div>
 
-                <div class="cc-strategy-banner">
-                  <span>✨ Compra después del día ${card.cutoffDay} → <strong>hasta ${cyc.maxFreeDays} días gratis</strong></span>
-                  <span style="font-weight:800;white-space:nowrap;">Hoy: ${cyc.freeDaysToday}d</span>
+      <!-- 2. RANKING DE TUS TARJETAS PARA EL DÍA SIMULADO -->
+      <div class="grid-2" style="margin-bottom:14px;">
+        ${evals.map((ev, rank) => {
+          const card = ev.card;
+          const isWin = rank === 0;
+          const isBad = ev.zone === "bad";
+          const spentThisMonth = curMonthExp
+            .filter((e) => Number(e.creditCardId) === Number(card.id))
+            .reduce((s, e) => s + Number(e.amount), 0);
+          const cardColor = card.color || D.CARD_COLORS[0].value;
+          const statusLine = isWin
+            ? `🥇 #1 Recomendada el día ${simDay} · ${ev.freeDays} días gratis`
+            : (isBad
+                ? `⛔ Evitar hoy (corta en ${ev.daysToCutoff}d) · ${ev.freeDays}d`
+                : `Opción #${rank + 1} · ${ev.freeDays} días gratis`);
+          return `
+            <div class="cc-plastic ${isWin ? "winner" : ""} ${isBad ? "danger-zone" : ""}" style="--card-bg:${esc(cardColor)};">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div style="min-width:0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;opacity:0.86;">${esc(card.bank)}</div>
+                  <div style="font-size:19px;font-weight:800;margin-top:2px;">${esc(card.name)}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                  <span class="strat-badge ${isWin ? "ok" : (isBad ? "bad" : "warn")}">${ev.freeDays}d gratis</span>
+                  <button type="button" class="btn btn-icon" style="background:rgba(255,255,255,0.18);color:#fff;width:30px;height:30px;min-height:30px;" data-action="edit-card" data-id="${card.id}" aria-label="Editar tarjeta">${ICONS.edit}</button>
+                  <button type="button" class="btn btn-icon" style="background:rgba(255,255,255,0.18);color:#fff;width:30px;height:30px;min-height:30px;" data-action="delete-card" data-id="${card.id}" aria-label="Eliminar tarjeta">${ICONS.trash}</button>
                 </div>
               </div>
-            `;
-          }).join("")}
+
+              <div class="cc-metrics">
+                <div class="cc-metric-box">
+                  <div class="cc-metric-label">Corte</div>
+                  <div class="cc-metric-val">Día ${card.cutoffDay}</div>
+                </div>
+                <div class="cc-metric-box">
+                  <div class="cc-metric-label">Pagas hasta</div>
+                  <div class="cc-metric-val">${formatJsDateShort(ev.payDate)}</div>
+                </div>
+                <div class="cc-metric-box">
+                  <div class="cc-metric-label">Gasto del mes</div>
+                  <div class="cc-metric-val tabular">${fmt(spentThisMonth)}</div>
+                </div>
+              </div>
+
+              <div class="cc-strategy-banner">
+                <span>${statusLine}</span>
+                <span style="font-weight:800;white-space:nowrap;">Máx: ${ev.maxCycleDays}d</span>
+              </div>
+
+              ${(() => {
+                const lim = Number(card.creditLimit || 0);
+                const fee = Number(card.handlingFee || 0);
+                if (lim <= 0 && fee <= 0) return "";
+                const utilPct = lim > 0 ? Math.min(100, (spentThisMonth / lim) * 100) : 0;
+                const utilCls = utilPct <= 30 ? "ok" : (utilPct <= 50 ? "warn" : "bad");
+                const utilNote = utilPct <= 30 ? "Óptimo (<30%)" : (utilPct <= 50 ? "Moderado" : "Alto · afecta puntaje");
+                return `
+                  <div class="cc-util-bar-wrap">
+                    ${lim > 0 ? `
+                      <div style="display:flex;justify-content:space-between;font-size:11px;opacity:0.92;">
+                        <span>Utilización cupo (${fmt(lim)})</span>
+                        <strong class="tabular">${utilPct.toFixed(0)}% · ${utilNote}</strong>
+                      </div>
+                      <div class="cc-util-track"><div class="cc-util-fill ${utilCls}" style="width:${utilPct.toFixed(1)}%;"></div></div>
+                    ` : ""}
+                    ${fee > 0 ? `<div style="font-size:11px;opacity:0.92;margin-top:3px;">⚠ Cuota de manejo: <strong class="tabular">${fmt(fee)}/mes</strong> (${fmt(fee * 12)}/año)</div>` : ""}
+                  </div>
+                `;
+              })()}
+            </div>
+          `;
+        }).join("")}
+      </div>
+
+      ${(() => {
+        const proj = D.calcInstallmentProjection(db, state.month, 6);
+        const hasAny = proj.months.some((m) => m.total > 0);
+        if (!hasAny) return "";
+        const maxVal = Math.max(...proj.months.map((m) => m.total), 1);
+        return `
+          <div class="card" style="margin-bottom:14px;">
+            <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+              <div>
+                <h3 class="card-title">Proyección de Compras a Cuotas (Próximos 6 Meses)</h3>
+                <p class="card-caption">Compromiso mensual automático de tus compras diferidas a 2+ cuotas</p>
+              </div>
+              <span class="strat-badge warn">Saldo en cuotas: ${fmt(proj.totalActiveInstallmentBalance)}</span>
+            </div>
+            <div class="stack" style="gap:9px;">
+              ${proj.months.map((m) => `
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px;">
+                    <span style="text-transform:capitalize;"><strong>${esc(formatMonthLabel(m.month))}</strong> · <span class="text-muted">${m.count} ${m.count === 1 ? "compra activa" : "compras activas"}</span></span>
+                    <strong class="tabular">${fmt(m.total)}</strong>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-fill" style="width:${((m.total / maxVal) * 100).toFixed(1)}%;background:var(--accent);"></div>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      })()}
+
+      <!-- 3. CURVA DE COBERTURA DE 31 DÍAS + DIAGNÓSTICO DE ESCALERA DE CORTES -->
+      <div class="grid-2" style="margin-bottom:14px;">
+        <div class="card">
+          <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+            <div>
+              <h3 class="card-title">Curva de Cobertura Mensual (Días 1–${totalDays})</h3>
+              <p class="card-caption">Toca una barra para simular ese día de compra</p>
+            </div>
+            <span class="strat-badge ${weakDays.length === 0 ? "ok" : "warn"}">Prom: ${avgDays.toFixed(1)}d · ${weakDays.length}d &lt;30d</span>
+          </div>
+          ${C.renderCardCoverageChart(dayWinners, simDay, formatJsDateShort)}
         </div>
 
         <div class="card">
-          <div class="card-header">
+          <div class="card-header" style="flex-wrap:wrap;gap:8px;">
             <div>
-              <h3 class="card-title">Calendario de Cortes, Pagos y Ventana Óptima</h3>
-              <p class="card-caption">Resaltado = ventana óptima post-corte · Puntos = corte (●) y límite de pago (◆)</p>
+              <h3 class="card-title">Diagnóstico de Escalera de Cortes</h3>
+              <p class="card-caption">Evaluación automática de separación entre tus tarjetas</p>
             </div>
+            <span class="strat-badge ${diagScoreCls}">${diagScoreLbl} · ${score}/100</span>
           </div>
-          <div class="cal-grid">
-            ${["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"].map((d) => `<div class="cal-dow">${d}</div>`).join("")}
-            ${Array.from({ length: firstDowMonday0 }).map(() => `<div></div>`).join("")}
-            ${Array.from({ length: totalDays }).map((_, idx) => {
-              const day = idx + 1;
-              const iso = `${state.month}-${String(day).padStart(2, "0")}`;
-              const isOptimal = db.creditCards.some((c) => day > c.cutoffDay && day <= c.cutoffDay + 5);
-              const markers = db.creditCards.flatMap((c) => {
-                const list = [];
-                if (c.cutoffDay === day) list.push(`<span class="cal-dot" style="background:${c.color};" title="Corte ${esc(c.name)}"></span>`);
-                if (c.paymentDay === day) list.push(`<span class="cal-dot" style="background:var(--text);border-radius:1px;" title="Pago ${esc(c.name)}"></span>`);
-                return list;
-              }).join("");
-              return `
-                <div class="cal-day ${isOptimal ? "optimal" : ""} ${iso === todayISO ? "today" : ""}">
-                  <span>${day}</span>
-                  <div class="cal-dots">${markers}</div>
-                </div>
-              `;
-            }).join("")}
+          <div class="stack" style="gap:8px;">
+            ${diagInsights.join("")}
           </div>
         </div>
-      `}
+      </div>
+
+      <!-- 4. CALENDARIO ESTRATÉGICO SEMÁFORO INTERACTIVO -->
+      <div class="card" style="margin-bottom:14px;">
+        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+          <div>
+            <h3 class="card-title">Calendario Estratégico de Compras · ${esc(monthNameCap)}</h3>
+            <p class="card-caption">Toca cualquier día para ver la tarjeta ganadora · ● Corte · ◆ Límite de pago</p>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="strat-badge ok">● Óptimo 40+d</span>
+            <span class="strat-badge warn">● Moderado 28–39d</span>
+            <span class="strat-badge bad">● Zona Roja &lt;28d</span>
+          </div>
+        </div>
+        <div class="cal-grid">
+          ${["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"].map((d) => `<div class="cal-dow">${d}</div>`).join("")}
+          ${Array.from({ length: firstDowMonday0 }).map(() => `<div></div>`).join("")}
+          ${dayWinners.map((w) => {
+            const iso = `${state.month}-${String(w.day).padStart(2, "0")}`;
+            const hasCutoff = db.creditCards.some((c) => Number(c.cutoffDay) === w.day);
+            const hasPay = db.creditCards.some((c) => Number(c.paymentDay) === w.day);
+            const shortCard = String(w.card.name || "").split(" ")[0];
+            const tag = hasCutoff ? "● Corte" : (hasPay ? "◆ Pago" : shortCard);
+            return `
+              <button type="button"
+                      class="cal-day strat-day zone-${w.zone} ${iso === todayISO ? "today" : ""} ${w.day === simDay ? "selected-sim" : ""}"
+                      data-action="cal-sim-day"
+                      data-val="${w.day}"
+                      title="Día ${w.day}: ${esc(w.card.name)} (${w.freeDays} días gratis)">
+                <div class="cal-day-top">
+                  <span class="tabular" style="font-weight:800;font-size:11.5px;">${w.day}</span>
+                  <span class="cal-day-free tabular">${w.freeDays}d</span>
+                </div>
+                <div class="cal-day-tag">${esc(tag)}</div>
+              </button>
+            `;
+          }).join("")}
+        </div>
+      </div>
+
+      <!-- 5. MANUAL COLAPSABLE DEL EXPERTO: 5 REGLAS DE ORO -->
+      <div class="card">
+        <button type="button" class="expert-accordion-btn" data-action="toggle-card-guide" aria-expanded="${state.cardGuideOpen ? "true" : "false"}">
+          <div>
+            <div style="font-size:10.5px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:var(--text-muted);">Manual Estratégico · 40 Años en Tarjetas de Crédito</div>
+            <div style="font-size:15px;font-weight:800;margin-top:2px;">Las 5 Reglas de Oro para Maximizar tu Plazo a 0% Interés</div>
+          </div>
+          <span class="strat-badge mono">${state.cardGuideOpen ? "Ocultar ▲" : "Ver guía ▼"}</span>
+        </button>
+        ${state.cardGuideOpen ? `
+          <div class="expert-rules-grid">
+            <div class="expert-rule-item">
+              <strong class="rule-title">1. Regla del Día +1 (Nunca el día del corte)</strong>
+              Evita compras grandes <strong>48 horas antes y el mismo día del corte</strong>: por compensación bancaria pueden caer en el cierre actual y reducir tu plazo de ~48 días a ~17 días. Compra desde el <strong>día siguiente al corte</strong>.
+            </div>
+            <div class="expert-rule-item">
+              <strong class="rule-title">2. Escalera de Cortes cada 10–15 días</strong>
+              Espaciando cortes entre tus tarjetas (ej. días 5, 15 y 25) eliminas los días muertos del mes y mantienes siempre una ventana activa de <strong>38 a 50 días gratis</strong>. En Colombia puedes pedir cambio de fecha de corte al banco.
+            </div>
+            <div class="expert-rule-item">
+              <strong class="rule-title">3. 1 Cuota + Pago Total = 0% Real</strong>
+              El financiamiento gratuito de 45–50 días <strong>solo aplica a 1 cuota</strong> pagando el 100% del extracto antes de la fecha límite. Diferir a cuotas activa intereses corrientes cercanos a la tasa de usura (~25–29% E.A.).
+            </div>
+            <div class="expert-rule-item">
+              <strong class="rule-title">4. Arbitraje de Liquidez (Float)</strong>
+              Apenas hagas una compra a 1 cuota, aparta ese dinero en tu <strong>cuenta de ahorros rentable</strong> (ej. ${simRate}% E.A.). Durante 45 días el banco te financia gratis mientras tu capital genera rendimientos.
+            </div>
+            <div class="expert-rule-item">
+              <strong class="rule-title">5. Pago T−2 Días Hábiles y Cupo &lt;30%</strong>
+              Paga <strong>2 días hábiles antes</strong> de la fecha límite para evitar atrasos ACH/PSE en festivos y mantén el saldo reportado por debajo del <strong>30% del cupo</strong> para fortalecer tu puntaje crediticio.
+            </div>
+          </div>
+        ` : ""}
+      </div>
     `;
   }
 
@@ -1298,7 +1883,8 @@
                       <strong style="font-size:14.5px;">${esc(g.name)}</strong>
                       <div style="display:flex;align-items:center;gap:4px;">
                         ${g.targetAmount && pct >= 100 ? `<span class="badge badge-success">¡Meta alcanzada!</span>` : ""}
-                        <button type="button" class="btn btn-ghost btn-icon" style="width:28px;height:28px;min-height:28px;" data-action="delete-savings-goal" data-id="${g.id}">${ICONS.trash}</button>
+                        <button type="button" class="btn btn-ghost btn-icon" style="width:28px;height:28px;min-height:28px;" data-action="edit-savings-goal" data-id="${g.id}" aria-label="Editar meta">${ICONS.edit}</button>
+                        <button type="button" class="btn btn-ghost btn-icon text-danger" style="width:28px;height:28px;min-height:28px;" data-action="delete-savings-goal" data-id="${g.id}" aria-label="Eliminar meta">${ICONS.trash}</button>
                       </div>
                     </div>
                     <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;">
@@ -1325,7 +1911,7 @@
         </div>
         ${db.savingsTransactions.length === 0 ? `<div class="empty-state"><p>Sin depósitos ni retiros registrados.</p></div>` : `
           <div class="list-divide">
-            ${[...db.savingsTransactions].reverse().slice(0, 12).map((tx) => {
+            ${[...db.savingsTransactions].reverse().slice(0, 15).map((tx) => {
               const acc = db.savingsAccounts.find((a) => Number(a.id) === Number(tx.accountId));
               return `
                 <div class="item-row">
@@ -1333,9 +1919,12 @@
                     <p class="item-title">${esc(tx.notes || (tx.type === "deposit" ? "Depósito" : "Retiro"))}</p>
                     <p class="item-sub">${acc ? esc(acc.name) : "Cuenta"} · ${formatDateShort(tx.date)}</p>
                   </div>
-                  <span class="tabular ${tx.type === "deposit" ? "text-success" : "text-danger"}" style="font-weight:700;">
-                    ${tx.type === "deposit" ? "+" : "−"}${fmt(tx.amount)}
-                  </span>
+                  <div class="item-right">
+                    <span class="tabular ${tx.type === "deposit" ? "text-success" : "text-danger"}" style="font-weight:700;">
+                      ${tx.type === "deposit" ? "+" : "−"}${fmt(tx.amount)}
+                    </span>
+                    <button type="button" class="btn btn-ghost btn-icon text-danger" style="width:28px;height:28px;min-height:28px;" data-action="delete-savings-tx" data-id="${tx.id}" title="Revertir y eliminar movimiento" aria-label="Revertir movimiento">${ICONS.trash}</button>
+                  </div>
                 </div>
               `;
             }).join("")}
@@ -1350,9 +1939,10 @@
     const monthEntries = db.incomeEntries
       .filter((e) => e.date && e.date.startsWith(state.month))
       .sort((a, b) => b.date.localeCompare(a.date));
+    const freqLabelMap = Object.fromEntries((D.INCOME_FREQUENCIES || []).map((f) => [f.value, f.label]));
     const expectedMonthly = db.incomeSources
       .filter((s) => s.isActive)
-      .reduce((acc, s) => acc + Number(s.expectedAmount || 0), 0);
+      .reduce((acc, s) => acc + D.normalizeIncomeMonthly(s.expectedAmount, s.frequency), 0);
     const receivedMonth = monthEntries.reduce((acc, e) => acc + Number(e.amount), 0);
     const historicalTotal = db.incomeEntries.reduce((acc, e) => acc + Number(e.amount), 0);
     const pending = Math.max(0, expectedMonthly - receivedMonth);
@@ -1376,7 +1966,7 @@
         <div class="kpi-card">
           <span class="kpi-label">Esperado Mensual</span>
           <div class="kpi-value tabular">${fmt(expectedMonthly)}</div>
-          <div class="kpi-meta">${db.incomeSources.filter((s) => s.isActive).length} fuentes activas</div>
+          <div class="kpi-meta">${db.incomeSources.filter((s) => s.isActive).length} fuentes (ajustado por frecuencia)</div>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Recibido en el Mes</span>
@@ -1406,15 +1996,17 @@
                 const rec = monthEntries
                   .filter((e) => Number(e.sourceId) === Number(src.id))
                   .reduce((s, e) => s + Number(e.amount), 0);
-                const exp = Number(src.expectedAmount || 0);
+                const exp = D.normalizeIncomeMonthly(src.expectedAmount, src.frequency);
                 const pct = exp > 0 ? Math.min(100, (rec / exp) * 100) : 100;
+                const fLbl = freqLabelMap[src.frequency] || "Mensual";
                 return `
                   <div>
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-                      <span style="font-weight:600;font-size:14px;">${esc(src.name)}</span>
-                      <span style="display:inline-flex;align-items:center;gap:6px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:6px;">
+                      <span style="font-weight:600;font-size:14px;">${esc(src.name)} <span class="badge badge-neutral" style="font-size:10px;padding:1px 6px;">${esc(fLbl)}</span></span>
+                      <span style="display:inline-flex;align-items:center;gap:4px;">
                         <span class="tabular" style="font-size:13px;"><strong class="text-success">${fmt(rec)}</strong>${exp > 0 ? ` / ${fmt(exp)}` : ""}</span>
-                        <button type="button" class="btn btn-ghost btn-icon text-danger" style="width:26px;height:26px;min-height:26px;" data-action="delete-income-source" data-id="${src.id}">${ICONS.trash}</button>
+                        <button type="button" class="btn btn-ghost btn-icon" style="width:26px;height:26px;min-height:26px;" data-action="edit-income-source" data-id="${src.id}" aria-label="Editar fuente">${ICONS.edit}</button>
+                        <button type="button" class="btn btn-ghost btn-icon text-danger" style="width:26px;height:26px;min-height:26px;" data-action="delete-income-source" data-id="${src.id}" aria-label="Eliminar fuente">${ICONS.trash}</button>
                       </span>
                     </div>
                     <div class="progress-track">
@@ -1443,7 +2035,8 @@
                     </div>
                     <div class="item-right">
                       <span class="amount-income tabular">+${fmt(en.amount)}</span>
-                      <button type="button" class="btn btn-ghost btn-icon text-danger" data-action="delete-income-entry" data-id="${en.id}">${ICONS.trash}</button>
+                      <button type="button" class="btn btn-ghost btn-icon" data-action="edit-income-entry" data-id="${en.id}" aria-label="Editar ingreso">${ICONS.edit}</button>
+                      <button type="button" class="btn btn-ghost btn-icon text-danger" data-action="delete-income-entry" data-id="${en.id}" aria-label="Eliminar ingreso">${ICONS.trash}</button>
                     </div>
                   </div>
                 `;
@@ -1808,6 +2401,7 @@
       const selectedCardId = data.creditCardId !== undefined ? data.creditCardId : (editing?.creditCardId || db.creditCards[0]?.id || "");
       const activeCard = db.creditCards.find((c) => String(c.id) === String(selectedCardId));
       const cardHint = activeCard ? D.calcCardCycle(activeCard, new Date()) : null;
+      const curInstallments = Math.max(1, Number(data.installments || editing?.installments || 1));
 
       title = editing ? "Editar Gasto" : "Nuevo Gasto";
       bodyHTML = `
@@ -1830,7 +2424,7 @@
             <div class="field">
               <label>Categoría *</label>
               <select class="select" name="categoryId" required>
-                ${db.categories.map((c) => `<option value="${c.id}" ${Number(editing?.categoryId || data.categoryId || 1) === Number(c.id) ? "selected" : ""}>${c.parentId ? "↳ " : ""}${esc(c.name)}</option>`).join("")}
+                ${db.categories.map((c) => `<option value="${c.id}" ${Number(editing?.categoryId || data.categoryId || db.categories[0]?.id || 1) === Number(c.id) ? "selected" : ""}>${c.parentId ? "↳ " : ""}${esc(c.name)}</option>`).join("")}
               </select>
             </div>
             <div class="field">
@@ -1846,19 +2440,25 @@
             </div>
           </div>
           ${method === "card" ? `
-            <div class="field">
-              <label>Tarjeta Utilizada</label>
-              ${db.creditCards.length > 0 ? `
-                <select class="select" name="creditCardId" id="modal-card-select">
-                  ${db.creditCards.map((c) => `<option value="${c.id}" ${String(selectedCardId) === String(c.id) ? "selected" : ""}>${esc(c.name)} (${esc(c.bank)} · Corte día ${c.cutoffDay})</option>`).join("")}
-                </select>
-                ${cardHint ? `<div class="card-caption text-success" style="margin-top:5px;">✨ Comprando hoy con ${esc(activeCard.name)} tienes <strong>${cardHint.freeDaysToday} días sin intereses</strong>.</div>` : ""}
-              ` : `
-                <select class="select" name="bank">
-                  ${D.COLOMBIAN_BANKS.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("")}
-                </select>
-              `}
+            <div class="form-row-2">
+              <div class="field">
+                <label>Tarjeta Utilizada</label>
+                ${db.creditCards.length > 0 ? `
+                  <select class="select" name="creditCardId" id="modal-card-select">
+                    ${db.creditCards.map((c) => `<option value="${c.id}" ${String(selectedCardId) === String(c.id) ? "selected" : ""}>${esc(c.name)} (${esc(c.bank)} · Corte día ${c.cutoffDay})</option>`).join("")}
+                  </select>
+                ` : `
+                  <select class="select" name="bank">
+                    ${D.COLOMBIAN_BANKS.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("")}
+                  </select>
+                `}
+              </div>
+              <div class="field">
+                <label>Número de Cuotas</label>
+                <input type="number" class="input" name="installments" min="1" max="36" value="${curInstallments}"/>
+              </div>
             </div>
+            ${cardHint ? `<div class="card-caption text-success" style="margin-top:-4px;">✨ A 1 cuota con ${esc(activeCard.name)} obtienes <strong>${cardHint.freeDaysToday} días a 0% interés</strong>. Si difieres a 2+ cuotas, Nómade proyectará el pago mensual en Tarjetas.</div>` : ""}
           ` : ""}
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
             <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
@@ -1918,6 +2518,16 @@
               <input type="number" class="input" name="paymentDay" min="1" max="31" required value="${editing?.paymentDay || data.paymentDay || 2}"/>
             </div>
           </div>
+          <div class="form-row-2">
+            <div class="field">
+              <label>Cupo Total (opcional)</label>
+              <input type="number" class="input" name="creditLimit" min="0" step="any" value="${editing?.creditLimit ? editing.creditLimit : ""}" placeholder="Ej. 8000000"/>
+            </div>
+            <div class="field">
+              <label>Cuota de Manejo / Mes (opcional)</label>
+              <input type="number" class="input" name="handlingFee" min="0" step="any" value="${editing?.handlingFee ? editing.handlingFee : ""}" placeholder="0 si es exenta"/>
+            </div>
+          </div>
           <div class="field">
             <label>Color de Tarjeta</label>
             <input type="hidden" name="color" value="${esc(selColor)}"/>
@@ -1971,26 +2581,28 @@
         </form>
       `;
     } else if (type === "debt-payment") {
-      const debt = db.debts.find((d) => Number(d.id) === Number(data.debtId));
+      const editing = data.editing || null;
+      const targetDebtId = editing ? editing.debtId : data.debtId;
+      const debt = db.debts.find((d) => Number(d.id) === Number(targetDebtId));
       const prog = debt ? D.calcDebtProgress(debt, db.debtPayments.filter((p) => Number(p.debtId) === Number(debt.id))) : null;
-      title = `Registrar Abono — ${debt ? debt.name : ""}`;
+      title = editing ? `Editar Abono — ${debt ? debt.name : ""}` : `Registrar Abono — ${debt ? debt.name : ""}`;
       bodyHTML = `
         <form id="modal-form" class="form-grid">
           <div class="field">
             <label>Monto del Pago *</label>
-            <input type="number" class="input" name="amount" min="1" step="any" required value="${prog ? Math.round(prog.cuota) : ""}"/>
+            <input type="number" class="input" name="amount" min="1" step="any" required value="${editing ? editing.amount : (prog ? Math.round(prog.cuota) : "")}"/>
           </div>
           <div class="field">
             <label>Fecha de Pago *</label>
-            <input type="date" class="input" name="paymentDate" required value="${D.getTodayISO()}"/>
+            <input type="date" class="input" name="paymentDate" required value="${editing ? editing.paymentDate : D.getTodayISO()}"/>
           </div>
           <div class="field">
             <label>Nota (opcional)</label>
-            <input type="text" class="input" name="notes" placeholder="Ej. Cuota mensual o abono extra"/>
+            <input type="text" class="input" name="notes" value="${esc(editing?.notes || "")}" placeholder="Ej. Cuota mensual o abono extra a capital"/>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;">
             <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
-            <button type="submit" class="btn btn-primary">Registrar Pago</button>
+            <button type="submit" class="btn btn-primary">${editing ? "Guardar Cambios" : "Registrar Pago"}</button>
           </div>
         </form>
       `;
@@ -2070,21 +2682,22 @@
         </form>
       `;
     } else if (type === "savings-goal") {
-      title = "Nueva Meta de Ahorro";
+      const editing = data.editing || null;
+      title = editing ? "Editar Meta de Ahorro" : "Nueva Meta de Ahorro";
       bodyHTML = `
         <form id="modal-form" class="form-grid">
           <div class="field">
             <label>Nombre de la Meta *</label>
-            <input type="text" class="input" name="name" required placeholder="Ej. Vacaciones, Cuota Inicial..."/>
+            <input type="text" class="input" name="name" required value="${esc(editing?.name || "")}" placeholder="Ej. Vacaciones, Cuota Inicial..."/>
           </div>
           <div class="form-row-2">
             <div class="field">
               <label>Monto Objetivo (opcional)</label>
-              <input type="number" class="input" name="targetAmount" min="0" step="any" placeholder="Sin límite"/>
+              <input type="number" class="input" name="targetAmount" min="0" step="any" value="${editing?.targetAmount || ""}" placeholder="Sin límite"/>
             </div>
             <div class="field">
-              <label>Ahorrado Inicial</label>
-              <input type="number" class="input" name="currentAmount" min="0" step="any" value="0"/>
+              <label>${editing ? "Ahorrado Actual" : "Ahorrado Inicial"}</label>
+              <input type="number" class="input" name="currentAmount" min="0" step="any" value="${editing ? editing.currentAmount : 0}"/>
             </div>
           </div>
           <div class="form-row-2">
@@ -2092,17 +2705,17 @@
               <label>Cuenta Vinculada</label>
               <select class="select" name="accountId">
                 <option value="">Sin cuenta específica</option>
-                ${db.savingsAccounts.map((a) => `<option value="${a.id}">${esc(a.name)} (${esc(a.institution)})</option>`).join("")}
+                ${db.savingsAccounts.map((a) => `<option value="${a.id}" ${String(editing?.accountId || "") === String(a.id) ? "selected" : ""}>${esc(a.name)} (${esc(a.institution)})</option>`).join("")}
               </select>
             </div>
             <div class="field">
               <label>Fecha Límite (opcional)</label>
-              <input type="date" class="input" name="deadline"/>
+              <input type="date" class="input" name="deadline" value="${esc(editing?.deadline || "")}"/>
             </div>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;">
             <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
-            <button type="submit" class="btn btn-primary">Crear Meta</button>
+            <button type="submit" class="btn btn-primary">${editing ? "Guardar Cambios" : "Crear Meta"}</button>
           </div>
         </form>
       `;
@@ -2155,66 +2768,201 @@
         </form>
       `;
     } else if (type === "income-source") {
-      title = "Nueva Fuente de Ingreso";
+      const editing = data.editing || null;
+      title = editing ? "Editar Fuente de Ingreso" : "Nueva Fuente de Ingreso";
       bodyHTML = `
         <form id="modal-form" class="form-grid">
           <div class="field">
             <label>Nombre de la Fuente *</label>
-            <input type="text" class="input" name="name" required placeholder="Ej. Nómina Empresa, Consultoría..."/>
+            <input type="text" class="input" name="name" required value="${esc(editing?.name || "")}" placeholder="Ej. Nómina Empresa, Consultoría..."/>
           </div>
           <div class="form-row-2">
             <div class="field">
               <label>Categoría</label>
               <select class="select" name="category">
-                ${D.INCOME_CATEGORIES.map((c) => `<option value="${c.value}">${esc(c.label)}</option>`).join("")}
+                ${D.INCOME_CATEGORIES.map((c) => `<option value="${c.value}" ${(editing?.category || "salary") === c.value ? "selected" : ""}>${esc(c.label)}</option>`).join("")}
               </select>
             </div>
             <div class="field">
               <label>Frecuencia</label>
               <select class="select" name="frequency">
-                ${D.INCOME_FREQUENCIES.map((f) => `<option value="${f.value}">${esc(f.label)}</option>`).join("")}
+                ${D.INCOME_FREQUENCIES.map((f) => `<option value="${f.value}" ${(editing?.frequency || "monthly") === f.value ? "selected" : ""}>${esc(f.label)}</option>`).join("")}
               </select>
             </div>
           </div>
           <div class="field">
-            <label>Monto Mensual Esperado (opcional)</label>
-            <input type="number" class="input" name="expectedAmount" min="0" step="any" placeholder="Ej. 4500000"/>
+            <label>Monto Esperado por Periodo (según frecuencia)</label>
+            <input type="number" class="input" name="expectedAmount" min="0" step="any" value="${editing?.expectedAmount || ""}" placeholder="Ej. 2250000 si es quincenal"/>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;">
             <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
-            <button type="submit" class="btn btn-primary">Crear Fuente</button>
+            <button type="submit" class="btn btn-primary">${editing ? "Guardar Cambios" : "Crear Fuente"}</button>
           </div>
         </form>
       `;
     } else if (type === "income-entry") {
-      title = "Registrar Ingreso Recibido";
+      const editing = data.editing || null;
+      title = editing ? "Editar Ingreso Recibido" : "Registrar Ingreso Recibido";
       bodyHTML = `
         <form id="modal-form" class="form-grid">
           <div class="field">
             <label>Fuente de Ingreso *</label>
             <select class="select" name="sourceId" required>
-              ${db.incomeSources.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("")}
+              ${db.incomeSources.map((s) => `<option value="${s.id}" ${Number(editing?.sourceId) === Number(s.id) ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
             </select>
           </div>
           <div class="form-row-2">
             <div class="field">
               <label>Monto Recibido *</label>
-              <input type="number" class="input" name="amount" min="1" step="any" required placeholder="Ej. 2400000"/>
+              <input type="number" class="input" name="amount" min="1" step="any" required value="${editing ? editing.amount : ""}" placeholder="Ej. 2400000"/>
             </div>
             <div class="field">
               <label>Fecha *</label>
-              <input type="date" class="input" name="date" required value="${D.getTodayISO()}"/>
+              <input type="date" class="input" name="date" required value="${editing ? editing.date : D.getTodayISO()}"/>
             </div>
           </div>
           <div class="field">
             <label>Notas (opcional)</label>
-            <input type="text" class="input" name="notes" placeholder="Ej. Pago primera quincena"/>
+            <input type="text" class="input" name="notes" value="${esc(editing?.notes || "")}" placeholder="Ej. Pago primera quincena"/>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;">
             <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
-            <button type="submit" class="btn btn-primary">Registrar Ingreso</button>
+            <button type="submit" class="btn btn-primary">${editing ? "Guardar Cambios" : "Registrar Ingreso"}</button>
           </div>
         </form>
+      `;
+    } else if (type === "recurring") {
+      const editing = data.editing || null;
+      const rKind = data.kind || editing?.kind || "expense";
+      title = editing ? "Editar Compromiso Recurrente" : "Nuevo Compromiso Fijo / Suscripción";
+      bodyHTML = `
+        <form id="modal-form" class="form-grid">
+          <div class="field">
+            <label>Tipo</label>
+            <div class="segmented">
+              <button type="button" class="${rKind === "expense" ? "active" : ""}" data-modal-rec-kind="expense">Gasto Fijo</button>
+              <button type="button" class="${rKind === "income" ? "active" : ""}" data-modal-rec-kind="income">Ingreso Fijo</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Nombre *</label>
+            <input type="text" class="input" name="name" required value="${esc(data.name ?? editing?.name ?? "")}" placeholder="Ej. Arriendo, Internet, Netflix, Nómina..."/>
+          </div>
+          <div class="form-row-2">
+            <div class="field">
+              <label>Monto Mensual (${db.settings.currency}) *</label>
+              <input type="number" class="input" name="amount" min="1" step="any" required value="${data.amount ?? editing?.amount ?? ""}" placeholder="Ej. 1200000"/>
+            </div>
+            <div class="field">
+              <label>Día del Mes (1–31) *</label>
+              <input type="number" class="input" name="dayOfMonth" min="1" max="31" required value="${data.dayOfMonth ?? editing?.dayOfMonth ?? 1}"/>
+            </div>
+          </div>
+          ${rKind === "expense" ? `
+            <div class="form-row-2">
+              <div class="field">
+                <label>Categoría *</label>
+                <select class="select" name="categoryId" required>
+                  ${db.categories.map((c) => `<option value="${c.id}" ${Number(editing?.categoryId || db.categories[0]?.id || 1) === Number(c.id) ? "selected" : ""}>${c.parentId ? "↳ " : ""}${esc(c.name)}</option>`).join("")}
+                </select>
+              </div>
+              <div class="field">
+                <label>Medio de Pago</label>
+                <select class="select" name="paymentMethod">
+                  <option value="cash" ${(editing?.paymentMethod || "cash") === "cash" ? "selected" : ""}>Efectivo / Débito</option>
+                  <option value="card" ${editing?.paymentMethod === "card" ? "selected" : ""}>Tarjeta de Crédito</option>
+                </select>
+              </div>
+            </div>
+            ${db.creditCards.length > 0 ? `
+              <div class="field">
+                <label>Tarjeta (si aplica)</label>
+                <select class="select" name="creditCardId">
+                  <option value="">Ninguna / Efectivo</option>
+                  ${db.creditCards.map((c) => `<option value="${c.id}" ${String(editing?.creditCardId || "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+                </select>
+              </div>
+            ` : ""}
+          ` : `
+            <div class="field">
+              <label>Fuente de Ingreso</label>
+              <select class="select" name="sourceId">
+                ${db.incomeSources.length > 0
+                  ? db.incomeSources.map((s) => `<option value="${s.id}" ${Number(editing?.sourceId) === Number(s.id) ? "selected" : ""}>${esc(s.name)}</option>`).join("")
+                  : `<option value="">Se creará fuente automática</option>`}
+              </select>
+            </div>
+          `}
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+            <button type="submit" class="btn btn-primary">${editing ? "Guardar Cambios" : "Guardar Recurrente"}</button>
+          </div>
+        </form>
+      `;
+    } else if (type === "confirm") {
+      title = data.title || "Confirmar acción";
+      bodyHTML = `
+        <div class="confirm-danger-box">${esc(data.body || "")}</div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+          <button type="button" class="btn btn-primary" style="background:var(--danger);border-color:var(--danger);color:#fff;" data-action="confirm-danger-ok">${esc(data.confirmLabel || "Confirmar")}</button>
+        </div>
+      `;
+    } else if (type === "global-search") {
+      title = "Búsqueda Global en Nómade";
+      const q = String(state.globalSearchQuery || "").trim().toLowerCase();
+      const hits = [];
+      if (q.length >= 1) {
+        (db.expenses || []).forEach((e) => {
+          const cat = getCategoryById(e.categoryId);
+          if (String(e.description || "").toLowerCase().includes(q) || cat.name.toLowerCase().includes(q) || String(e.bank || "").toLowerCase().includes(q)) {
+            hits.push({ kind: "Gasto", title: e.description, sub: `${cat.name} · ${e.date}`, amount: `−${fmt(e.personalAmount ?? e.amount)}`, route: "expenses", month: String(e.date || "").slice(0, 7) });
+          }
+        });
+        (db.incomeEntries || []).forEach((en) => {
+          const src = db.incomeSources.find((s) => Number(s.id) === Number(en.sourceId));
+          if (String(src?.name || "").toLowerCase().includes(q) || String(en.notes || "").toLowerCase().includes(q)) {
+            hits.push({ kind: "Ingreso", title: src ? src.name : "Ingreso", sub: `${en.date}${en.notes ? ` · ${en.notes}` : ""}`, amount: `+${fmt(en.amount)}`, route: "income", month: String(en.date || "").slice(0, 7) });
+          }
+        });
+        (db.creditCards || []).forEach((c) => {
+          if (String(c.name || "").toLowerCase().includes(q) || String(c.bank || "").toLowerCase().includes(q)) {
+            hits.push({ kind: "Tarjeta", title: c.name, sub: `${c.bank} · Corte día ${c.cutoffDay}`, amount: c.creditLimit ? `Cupo ${fmt(c.creditLimit)}` : "", route: "cards", month: "" });
+          }
+        });
+        (db.debts || []).forEach((d) => {
+          if (String(d.name || "").toLowerCase().includes(q) || String(d.description || "").toLowerCase().includes(q)) {
+            hits.push({ kind: "Préstamo", title: d.name, sub: `${d.monthlyRate}% mensual · ${d.termMonths}m`, amount: fmt(d.principal), route: "debts", month: "" });
+          }
+        });
+        (db.savingsAccounts || []).forEach((a) => {
+          if (String(a.name || "").toLowerCase().includes(q) || String(a.institution || "").toLowerCase().includes(q)) {
+            hits.push({ kind: "Ahorro", title: a.name, sub: `${a.institution} · ${a.annualRate}% E.A.`, amount: fmt(a.balance), route: "savings", month: "" });
+          }
+        });
+        (db.recurringItems || []).forEach((r) => {
+          if (String(r.name || "").toLowerCase().includes(q)) {
+            hits.push({ kind: "Recurrente", title: r.name, sub: `Día ${r.dayOfMonth} · ${r.kind === "income" ? "Ingreso" : "Gasto"}`, amount: fmt(r.amount), route: "dashboard", month: "" });
+          }
+        });
+      }
+      bodyHTML = `
+        <div class="field">
+          <input type="search" class="input" id="global-search-input" value="${esc(state.globalSearchQuery)}" placeholder="Busca gastos, ingresos, tarjetas, deudas, ahorros..." autofocus/>
+        </div>
+        <div class="global-search-results">
+          ${!q ? `<div class="empty-state" style="padding:18px 8px;"><p>Escribe una palabra (ej. mercado, Nu, salario, arriendo) para saltar directo al registro.</p></div>`
+            : hits.length === 0 ? `<div class="empty-state" style="padding:18px 8px;"><p>Sin resultados para "${esc(state.globalSearchQuery)}".</p></div>`
+            : `<div class="list-divide">${hits.slice(0, 20).map((h) => `
+              <button type="button" class="item-row" style="width:100%;background:transparent;border:none;text-align:left;cursor:pointer;color:var(--text);" data-action="jump-search-hit" data-route="${esc(h.route)}" data-month="${esc(h.month)}">
+                <div>
+                  <p class="item-title"><span class="badge badge-neutral" style="margin-right:6px;">${esc(h.kind)}</span>${esc(h.title)}</p>
+                  <p class="item-sub">${esc(h.sub)}</p>
+                </div>
+                <strong class="tabular">${esc(h.amount)}</strong>
+              </button>
+            `).join("")}</div>`}
+        </div>
       `;
     }
 
@@ -2245,6 +2993,35 @@
       });
     }
 
+    const gSearch = document.getElementById("global-search-input");
+    if (gSearch) {
+      gSearch.addEventListener("input", (e) => {
+        state.globalSearchQuery = e.target.value;
+        const pos = e.target.selectionStart;
+        renderModal();
+        const next = document.getElementById("global-search-input");
+        if (next) {
+          next.focus();
+          next.setSelectionRange(pos, pos);
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-modal-rec-kind]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!form) return;
+        const fd = new FormData(form);
+        state.modal.data = {
+          ...state.modal.data,
+          name: fd.get("name"),
+          amount: fd.get("amount"),
+          dayOfMonth: fd.get("dayOfMonth"),
+          kind: btn.getAttribute("data-modal-rec-kind")
+        };
+        renderModal();
+      });
+    });
+
     document.querySelectorAll("[data-modal-method]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (!form) return;
@@ -2255,6 +3032,7 @@
           description: fd.get("description"),
           categoryId: fd.get("categoryId"),
           date: fd.get("date"),
+          installments: fd.get("installments") || 1,
           paymentMethod: btn.getAttribute("data-modal-method")
         };
         renderModal();
@@ -2271,6 +3049,7 @@
           description: fd.get("description"),
           categoryId: fd.get("categoryId"),
           date: fd.get("date"),
+          installments: fd.get("installments") || 1,
           paymentMethod: "card",
           creditCardId: cardSel.value
         };
@@ -2310,12 +3089,22 @@
 
     if (type === "expense") {
       const amount = Number(fd.get("amount"));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        showToast("Ingresa un monto mayor a 0");
+        return;
+      }
       const rawPersonal = fd.get("personalAmount");
-      const personalAmount = rawPersonal ? Number(rawPersonal) : amount;
+      const personalAmount = rawPersonal !== "" && rawPersonal != null ? Number(rawPersonal) : amount;
+      if (!Number.isFinite(personalAmount) || personalAmount < 0 || personalAmount > amount) {
+        showToast("El aporte personal debe estar entre 0 y el monto total");
+        return;
+      }
       const method = data.paymentMethod || (data.editing ? data.editing.paymentMethod : "cash");
       let creditCardId = null;
       let bank = null;
+      let installments = 1;
       if (method === "card") {
+        installments = Math.min(36, Math.max(1, parseInt(fd.get("installments") || "1", 10) || 1));
         if (fd.get("creditCardId")) {
           creditCardId = Number(fd.get("creditCardId"));
           const cardObj = db.creditCards.find((c) => Number(c.id) === creditCardId);
@@ -2329,11 +3118,12 @@
         amount,
         personalAmount,
         description: String(fd.get("description")).trim(),
-        categoryId: Number(fd.get("categoryId")),
+        categoryId: Number(fd.get("categoryId")) || (db.categories[0]?.id || 1),
         date: String(fd.get("date")),
         paymentMethod: method,
         creditCardId,
-        bank
+        bank,
+        installments
       };
 
       if (data.editing) {
@@ -2342,10 +3132,15 @@
       } else {
         db.expenses.push({ id: D.allocId(db), ...payload });
         state.month = payload.date.slice(0, 7);
+        state.year = Number(payload.date.slice(0, 4)) || state.year;
         showToast("Gasto registrado");
       }
     } else if (type === "budget") {
       const amount = Number(fd.get("amount"));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        showToast("El límite del presupuesto debe ser mayor a 0");
+        return;
+      }
       if (data.editing) {
         db.budgets = db.budgets.map((b) => (b.id === data.editing.id ? { ...b, amount } : b));
       } else {
@@ -2364,6 +3159,8 @@
         bank: String(fd.get("bank")),
         cutoffDay: Math.min(31, Math.max(1, Number(fd.get("cutoffDay")))),
         paymentDay: Math.min(31, Math.max(1, Number(fd.get("paymentDay")))),
+        creditLimit: Math.max(0, Number(fd.get("creditLimit") || 0)),
+        handlingFee: Math.max(0, Number(fd.get("handlingFee") || 0)),
         color: String(fd.get("color") || "#6366f1")
       };
       if (data.editing) {
@@ -2373,11 +3170,18 @@
       }
       showToast("Tarjeta guardada");
     } else if (type === "debt") {
+      const principal = Number(fd.get("principal"));
+      const monthlyRate = Number(fd.get("monthlyRate"));
+      const termMonths = parseInt(fd.get("termMonths"), 10);
+      if (!Number.isFinite(principal) || principal <= 0 || !Number.isFinite(monthlyRate) || monthlyRate < 0 || !Number.isFinite(termMonths) || termMonths < 1) {
+        showToast("Verifica monto, tasa (>= 0) y plazo (>= 1 mes)");
+        return;
+      }
       const payload = {
         name: String(fd.get("name")).trim(),
-        principal: Number(fd.get("principal")),
-        monthlyRate: Number(fd.get("monthlyRate")),
-        termMonths: Number(fd.get("termMonths")),
+        principal,
+        monthlyRate,
+        termMonths,
         startDate: String(fd.get("startDate")),
         description: String(fd.get("description") || "").trim()
       };
@@ -2388,14 +3192,23 @@
       }
       showToast("Préstamo guardado");
     } else if (type === "debt-payment") {
-      db.debtPayments.push({
-        id: D.allocId(db),
-        debtId: Number(data.debtId),
-        amount: Number(fd.get("amount")),
+      const amount = Number(fd.get("amount"));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        showToast("El monto del abono debe ser mayor a 0");
+        return;
+      }
+      const payload = {
+        amount,
         paymentDate: String(fd.get("paymentDate")),
         notes: String(fd.get("notes") || "").trim()
-      });
-      showToast("Abono registrado");
+      };
+      if (data.editing) {
+        db.debtPayments = db.debtPayments.map((p) => (Number(p.id) === Number(data.editing.id) ? { ...p, ...payload } : p));
+        showToast("Abono actualizado y saldo recalculado");
+      } else {
+        db.debtPayments.push({ id: D.allocId(db), debtId: Number(data.debtId), ...payload });
+        showToast("Abono registrado y saldo actualizado");
+      }
     } else if (type === "category") {
       const payload = {
         name: String(fd.get("name")).trim(),
@@ -2413,8 +3226,8 @@
       const payload = {
         name: String(fd.get("name")).trim(),
         institution: String(fd.get("institution")),
-        annualRate: Number(fd.get("annualRate") || 0),
-        balance: Number(fd.get("balance") || 0),
+        annualRate: Math.max(0, Number(fd.get("annualRate") || 0)),
+        balance: Math.max(0, Number(fd.get("balance") || 0)),
         color: String(fd.get("color") || "#a1a1aa")
       };
       if (data.editing) {
@@ -2424,19 +3237,28 @@
       }
       showToast("Cuenta de ahorro guardada");
     } else if (type === "savings-goal") {
-      db.savingsGoals.push({
-        id: D.allocId(db),
+      const payload = {
         name: String(fd.get("name")).trim(),
-        targetAmount: fd.get("targetAmount") ? Number(fd.get("targetAmount")) : null,
-        currentAmount: Number(fd.get("currentAmount") || 0),
+        targetAmount: fd.get("targetAmount") ? Math.max(0, Number(fd.get("targetAmount"))) : null,
+        currentAmount: Math.max(0, Number(fd.get("currentAmount") || 0)),
         accountId: fd.get("accountId") ? Number(fd.get("accountId")) : null,
         deadline: String(fd.get("deadline") || ""),
         color: "#a1a1aa"
-      });
-      showToast("Meta creada");
+      };
+      if (data.editing) {
+        db.savingsGoals = db.savingsGoals.map((g) => (Number(g.id) === Number(data.editing.id) ? { ...g, ...payload } : g));
+        showToast("Meta actualizada");
+      } else {
+        db.savingsGoals.push({ id: D.allocId(db), ...payload });
+        showToast("Meta creada");
+      }
     } else if (type === "savings-tx") {
       const txType = String(fd.get("txType"));
       const amt = Number(fd.get("amount"));
+      if (!Number.isFinite(amt) || amt <= 0) {
+        showToast("El monto debe ser mayor a 0");
+        return;
+      }
       const accId = Number(fd.get("accountId"));
       const goalId = fd.get("goalId") ? Number(fd.get("goalId")) : null;
       const sign = txType === "deposit" ? 1 : -1;
@@ -2460,27 +3282,70 @@
       });
       showToast("Movimiento aplicado");
     } else if (type === "income-source") {
-      db.incomeSources.push({
-        id: D.allocId(db),
+      const payload = {
         name: String(fd.get("name")).trim(),
         category: String(fd.get("category")),
         frequency: String(fd.get("frequency")),
-        expectedAmount: fd.get("expectedAmount") ? Number(fd.get("expectedAmount")) : null,
+        expectedAmount: fd.get("expectedAmount") ? Math.max(0, Number(fd.get("expectedAmount"))) : null,
         color: "#a1a1aa",
         isActive: true
-      });
-      showToast("Fuente creada");
+      };
+      if (data.editing) {
+        db.incomeSources = db.incomeSources.map((s) => (Number(s.id) === Number(data.editing.id) ? { ...s, ...payload } : s));
+        showToast("Fuente actualizada");
+      } else {
+        db.incomeSources.push({ id: D.allocId(db), ...payload });
+        showToast("Fuente creada");
+      }
     } else if (type === "income-entry") {
+      const amount = Number(fd.get("amount"));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        showToast("El monto recibido debe ser mayor a 0");
+        return;
+      }
       const dateStr = String(fd.get("date"));
-      db.incomeEntries.push({
-        id: D.allocId(db),
+      const payload = {
         sourceId: Number(fd.get("sourceId")),
-        amount: Number(fd.get("amount")),
+        amount,
         date: dateStr,
         notes: String(fd.get("notes") || "").trim()
-      });
-      state.month = dateStr.slice(0, 7);
-      showToast("Ingreso registrado");
+      };
+      if (data.editing) {
+        db.incomeEntries = db.incomeEntries.map((en) => (Number(en.id) === Number(data.editing.id) ? { ...en, ...payload } : en));
+        showToast("Ingreso actualizado");
+      } else {
+        db.incomeEntries.push({ id: D.allocId(db), ...payload });
+        state.month = dateStr.slice(0, 7);
+        state.year = Number(dateStr.slice(0, 4)) || state.year;
+        showToast("Ingreso registrado");
+      }
+    } else if (type === "recurring") {
+      const amount = Number(fd.get("amount"));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        showToast("El monto debe ser mayor a 0");
+        return;
+      }
+      const rKind = data.kind || data.editing?.kind || "expense";
+      const payload = {
+        name: String(fd.get("name")).trim(),
+        kind: rKind,
+        amount,
+        dayOfMonth: Math.min(31, Math.max(1, parseInt(fd.get("dayOfMonth") || "1", 10) || 1)),
+        categoryId: rKind === "expense" ? Number(fd.get("categoryId") || db.categories[0]?.id || 1) : null,
+        paymentMethod: rKind === "expense" ? String(fd.get("paymentMethod") || "cash") : "cash",
+        creditCardId: rKind === "expense" && fd.get("creditCardId") ? Number(fd.get("creditCardId")) : null,
+        sourceId: rKind === "income" && fd.get("sourceId") ? Number(fd.get("sourceId")) : null,
+        active: true,
+        lastAppliedMonth: data.editing?.lastAppliedMonth || ""
+      };
+      if (!Array.isArray(db.recurringItems)) db.recurringItems = [];
+      if (data.editing) {
+        db.recurringItems = db.recurringItems.map((r) => (Number(r.id) === Number(data.editing.id) ? { ...r, ...payload } : r));
+        showToast("Compromiso fijo actualizado");
+      } else {
+        db.recurringItems.push({ id: D.allocId(db), ...payload });
+        showToast("Compromiso fijo guardado");
+      }
     }
 
     D.NativeBridge.haptic("confirm");
@@ -2489,10 +3354,10 @@
     renderAll();
   }
 
-  // ==================== EXPORTACIÓN CSV / JSON ====================
+  // ==================== EXPORTACIÓN CSV / EXCEL ====================
   function exportCurrentMonthCSV() {
     const rows = getMonthExpenses(state.month);
-    const header = ["Fecha", "Descripcion", "Categoria", "MetodoPago", "Banco", "MontoTotal", "AportePersonal", "Moneda"];
+    const header = ["Fecha", "Descripcion", "Categoria", "MetodoPago", "Banco", "Cuotas", "MontoTotal", "AportePersonal", "Moneda"];
     const lines = [header.join(",")];
     rows.forEach((e) => {
       const cat = getCategoryById(e.categoryId);
@@ -2502,14 +3367,33 @@
         `"${String(cat.name).replace(/"/g, '""')}"`,
         e.paymentMethod === "card" ? "Tarjeta" : "Efectivo",
         `"${String(e.bank || "").replace(/"/g, '""')}"`,
+        Math.max(1, Number(e.installments || 1)),
         e.amount,
         e.personalAmount ?? e.amount,
         db.settings.currency
       ];
       lines.push(cols.join(","));
     });
-    D.NativeBridge.exportFile(`Nomade_${state.month}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
-    showToast("CSV generado");
+    D.NativeBridge.exportFile(`Nomade_${state.month}.csv`, "\uFEFF" + lines.join("\n"), "text/csv;charset=utf-8");
+    showToast("CSV generado para Excel");
+  }
+
+  function exportAnnualCSV() {
+    const yr = state.year;
+    const header = ["Mes", "Ingresos", "Gastos", "BalanceNeto", "TasaAhorroPct", "Movimientos", "Moneda"];
+    const lines = [header.join(",")];
+    for (let m = 1; m <= 12; m++) {
+      const ym = `${yr}-${String(m).padStart(2, "0")}`;
+      const mExps = getMonthExpenses(ym);
+      const mIncs = (db.incomeEntries || []).filter((en) => en.date && String(en.date).startsWith(ym));
+      const g = mExps.reduce((s, e) => s + Number(e.personalAmount ?? e.amount), 0);
+      const i = mIncs.reduce((s, en) => s + Number(en.amount || 0), 0);
+      const net = i - g;
+      const rate = i > 0 ? ((net / i) * 100).toFixed(1) : "0.0";
+      lines.push([ym, i, g, net, rate, mExps.length, db.settings.currency].join(","));
+    }
+    D.NativeBridge.exportFile(`Nomade_Resumen_Anual_${yr}.csv`, "\uFEFF" + lines.join("\n"), "text/csv;charset=utf-8");
+    showToast(`Reporte anual ${yr} exportado para Excel`);
   }
 
   // ==================== RENDERIZADO GLOBAL Y EVENTOS ====================
@@ -2553,6 +3437,68 @@
       default: main.innerHTML = renderDashboardView();
     }
 
+    if (typeof C.bindInteractiveCharts === "function") {
+      C.bindInteractiveCharts(main, {
+        onSelectMonth: (ym) => {
+          if (ym && ym !== state.month) {
+            state.month = ym;
+            state.year = Number(ym.slice(0, 4));
+            renderMainView();
+          }
+        },
+        onSelectSimDay: (day) => {
+          if (Number.isFinite(day)) {
+            state.cardSimDay = day;
+            renderMainView();
+          }
+        }
+      });
+    }
+
+    // Simulador de Tarjetas: actualización fluida sin perder foco al escribir monto/tasa
+    const simDaySlider = document.getElementById("card-sim-day");
+    if (simDaySlider) {
+      simDaySlider.addEventListener("input", (e) => {
+        state.cardSimDay = Number(e.target.value || 1);
+        const dayLbl = document.getElementById("card-sim-day-val");
+        if (dayLbl) dayLbl.textContent = `Día ${state.cardSimDay}`;
+      });
+      simDaySlider.addEventListener("change", (e) => {
+        state.cardSimDay = Number(e.target.value || 1);
+        renderMainView();
+      });
+    }
+
+    const updateFloatReadoutOnly = () => {
+      const [yr, mo] = state.month.split("-").map(Number);
+      const port = D.analyzeCardPortfolio(db.creditCards, yr, mo - 1, state.cardSimDay);
+      if (!port.best) return;
+      const arb = D.calcFloatArbitrage(state.cardSimAmount, port.best.freeDays, getEffectiveSimRate());
+      const pEl = document.getElementById("card-sim-profit-val");
+      if (pEl) pEl.textContent = `+${fmt(arb.floatProfit)}`;
+      const wEl = document.getElementById("card-sim-installment-warn");
+      if (wEl) {
+        wEl.textContent = `A 1 cuota pagando total = ${fmt(0)} interés · A 12 cuotas (~26% E.A.) pagarías ${fmt(arb.lostInterest12)} al banco.`;
+      }
+    };
+
+    const simAmountInput = document.getElementById("card-sim-amount");
+    if (simAmountInput) {
+      simAmountInput.addEventListener("input", (e) => {
+        state.cardSimAmount = Math.max(0, Number(e.target.value || 0));
+        updateFloatReadoutOnly();
+      });
+    }
+
+    const simRateInput = document.getElementById("card-sim-rate");
+    if (simRateInput) {
+      simRateInput.addEventListener("input", (e) => {
+        const val = e.target.value;
+        state.cardSimRate = val === "" ? 0 : Math.max(0, Number(val));
+        updateFloatReadoutOnly();
+      });
+    }
+
     const trackTestForm = document.getElementById("track-test-form");
     if (trackTestForm) {
       trackTestForm.addEventListener("submit", (ev) => {
@@ -2594,6 +3540,44 @@
         renderMainView();
       });
     }
+    const cardFilter = document.getElementById("exp-card-filter");
+    if (cardFilter) {
+      cardFilter.addEventListener("change", (e) => {
+        state.expenseCardFilter = e.target.value;
+        renderMainView();
+      });
+    }
+    const dateFromInput = document.getElementById("exp-date-from");
+    if (dateFromInput) {
+      dateFromInput.addEventListener("change", (e) => {
+        state.expenseDateFrom = e.target.value;
+        renderMainView();
+      });
+    }
+    const dateToInput = document.getElementById("exp-date-to");
+    if (dateToInput) {
+      dateToInput.addEventListener("change", (e) => {
+        state.expenseDateTo = e.target.value;
+        renderMainView();
+      });
+    }
+    const debtExtraSlider = document.getElementById("debt-extra-slider");
+    if (debtExtraSlider) {
+      debtExtraSlider.addEventListener("input", (e) => {
+        state.debtExtraMonthly = Math.max(0, Number(e.target.value || 0));
+        const valEl = document.getElementById("debt-extra-val");
+        if (valEl) valEl.textContent = `${fmt(state.debtExtraMonthly)} / mes`;
+        const sim = D.simulateDebtPayoffStrategy(db.debts, db.debtPayments, state.debtExtraMonthly, state.debtStrategyMode);
+        const intEl = document.getElementById("debt-sim-int");
+        const moEl = document.getElementById("debt-sim-mo");
+        if (intEl) intEl.textContent = fmt(sim.interestSaved);
+        if (moEl) moEl.textContent = sim.monthsSaved > 0 ? `${sim.monthsSaved} ${sim.monthsSaved === 1 ? "mes" : "meses"} antes` : `${sim.monthsWithExtra} meses totales`;
+      });
+      debtExtraSlider.addEventListener("change", (e) => {
+        state.debtExtraMonthly = Math.max(0, Number(e.target.value || 0));
+        renderMainView();
+      });
+    }
     const currSelect = document.getElementById("settings-currency");
     if (currSelect) {
       currSelect.addEventListener("change", (e) => {
@@ -2615,10 +3599,10 @@
             const normalized = D.normalizeReplitDump ? D.normalizeReplitDump(parsed) : parsed;
             if (normalized && Array.isArray(normalized.expenses) && Array.isArray(normalized.categories)) {
               db = normalized;
-              persist();
+              persist({ markAllDirty: true });
               applyTheme();
               renderAll();
-              showToast("Respaldo importado correctamente");
+              showToast("Respaldo importado y sincronizándose con la nube");
             } else {
               showToast("Archivo JSON no válido");
             }
@@ -2649,27 +3633,22 @@
   }
 
   function runAutoCaptureSimulation(sourceHint, title, body) {
-    let res = null;
-    if (D.NativeBridge.isAndroid()) {
-      res = D.NativeBridge.testAutoCaptureNotification(sourceHint, title, body);
-      db = D.loadDB();
-    } else {
-      const st = D.NativeBridge.getAutoCaptureStatus(db);
-      res = D.applyWebAutoCapture(db, sourceHint, title, body, st.prefs);
-      persist();
-    }
+    // Fix #1: aplicar siempre sobre el espacio activo multiusuario (Web + Android APK) para persistir en localStorage, SQLite y Supabase
+    const st = D.NativeBridge.getAutoCaptureStatus(db);
+    const res = D.applyWebAutoCapture(db, sourceHint, title, body, st.prefs);
 
     if (!res || !res.ok) {
       showToast(res?.reason || "No se detectó un gasto válido");
       return;
     }
 
+    persist();
     D.NativeBridge.haptic("confirm");
     if (res.status === "batch") {
       const extra = res.merged > 0 ? ` · ${res.merged} duplicados fusionados` : "";
       showToast(`⚡ Lote procesado: ${res.recorded} gastos (${fmt(res.amount)})${extra}`);
     } else if (res.status === "recorded") {
-      showToast(`⚡ Registrado: ${fmt(res.amount)} · ${res.merchant} (${res.categoryName || "Varios"})`);
+      showToast(`⚡ Registrado y sincronizando: ${fmt(res.amount)} · ${res.merchant} (${res.categoryName || "Varios"})`);
     } else if (res.status === "merged") {
       showToast(`⚡ Duplicado evitado: fusionado con ${res.mergedWith || "registro previo"}`);
     } else if (res.status === "ignored_income") {
@@ -2704,6 +3683,129 @@
         state.drawerOpen = !state.drawerOpen;
         renderShellState();
         break;
+      case "open-global-search":
+        state.globalSearchQuery = "";
+        state.modal = { type: "global-search", data: {} };
+        renderModal();
+        break;
+      case "jump-search-hit": {
+        const targetRoute = actEl.getAttribute("data-route") || "dashboard";
+        const targetMonth = actEl.getAttribute("data-month") || "";
+        if (/^\d{4}-\d{2}$/.test(targetMonth)) {
+          state.month = targetMonth;
+          state.year = Number(targetMonth.slice(0, 4));
+        }
+        state.modal = null;
+        state.route = targetRoute;
+        renderAll();
+        break;
+      }
+      case "confirm-danger-ok": {
+        const fn = state.modal?.data?.onConfirm;
+        state.modal = null;
+        if (typeof fn === "function") fn();
+        renderAll();
+        break;
+      }
+      case "clear-exp-filters":
+        state.expenseSearch = "";
+        state.expenseCategoryFilter = "all";
+        state.expenseMethodFilter = "all";
+        state.expenseCardFilter = "all";
+        state.expenseDateFrom = "";
+        state.expenseDateTo = "";
+        renderMainView();
+        break;
+      case "export-annual-csv":
+        exportAnnualCSV();
+        break;
+      case "print-annual-pdf":
+        window.print();
+        break;
+      case "debt-strategy-mode": {
+        const mode = actEl.getAttribute("data-val") === "snowball" ? "snowball" : "avalanche";
+        state.debtStrategyMode = mode;
+        renderMainView();
+        break;
+      }
+      case "open-recurring-modal":
+        state.modal = { type: "recurring", data: {} };
+        renderModal();
+        break;
+      case "edit-recurring": {
+        const rec = (db.recurringItems || []).find((r) => Number(r.id) === id);
+        if (rec) {
+          state.modal = { type: "recurring", data: { editing: rec, kind: rec.kind } };
+          renderModal();
+        }
+        break;
+      }
+      case "apply-recurring": {
+        const rec = (db.recurringItems || []).find((r) => Number(r.id) === id);
+        if (!rec || rec.lastAppliedMonth === state.month) break;
+        const [yr, mo] = state.month.split("-").map(Number);
+        const dayClamped = Math.min(D.daysInMonth(yr, mo - 1), Math.max(1, Number(rec.dayOfMonth || 1)));
+        const dateISO = `${state.month}-${String(dayClamped).padStart(2, "0")}`;
+        if (rec.kind === "income") {
+          let srcId = rec.sourceId;
+          if (!srcId || !db.incomeSources.some((s) => Number(s.id) === Number(srcId))) {
+            const existingSrc = db.incomeSources.find((s) => s.name.toLowerCase() === rec.name.toLowerCase());
+            if (existingSrc) {
+              srcId = existingSrc.id;
+            } else {
+              srcId = D.allocId(db);
+              db.incomeSources.push({
+                id: srcId,
+                name: rec.name,
+                category: "salary",
+                frequency: "monthly",
+                expectedAmount: rec.amount,
+                color: "#a1a1aa",
+                isActive: true
+              });
+            }
+          }
+          db.incomeEntries.push({
+            id: D.allocId(db),
+            sourceId: Number(srcId),
+            amount: Number(rec.amount),
+            date: dateISO,
+            notes: "Ingreso recurrente"
+          });
+        } else {
+          const cardObj = rec.creditCardId ? db.creditCards.find((c) => Number(c.id) === Number(rec.creditCardId)) : null;
+          db.expenses.push({
+            id: D.allocId(db),
+            amount: Number(rec.amount),
+            personalAmount: Number(rec.amount),
+            description: rec.name,
+            categoryId: Number(rec.categoryId || db.categories[0]?.id || 1),
+            date: dateISO,
+            paymentMethod: rec.paymentMethod === "card" ? "card" : "cash",
+            creditCardId: rec.paymentMethod === "card" && cardObj ? cardObj.id : null,
+            bank: rec.paymentMethod === "card" && cardObj ? cardObj.bank : null,
+            installments: 1
+          });
+        }
+        rec.lastAppliedMonth = state.month;
+        persist();
+        renderAll();
+        showToast(`✓ "${rec.name}" registrado en ${formatMonthLabel(state.month)}`);
+        break;
+      }
+      case "delete-recurring": {
+        const snapshot = (db.recurringItems || []).find((r) => Number(r.id) === id);
+        if (!snapshot) break;
+        db.recurringItems = (db.recurringItems || []).filter((r) => Number(r.id) !== id);
+        persist();
+        renderAll();
+        showUndoToast(`Compromiso "${snapshot.name}" eliminado`, () => {
+          db.recurringItems = [...(db.recurringItems || []), snapshot];
+          persist();
+          renderAll();
+        });
+        break;
+      }
       case "set-view": {
         const mode = actEl.getAttribute("data-view-mode") === "desktop" ? "desktop" : "mobile";
         state.viewMode = mode;
@@ -2734,10 +3836,12 @@
       }
       case "prev-month":
         state.month = D.shiftMonthISO(state.month, -1);
+        state.year = Number(state.month.slice(0, 4));
         renderMainView();
         break;
       case "next-month":
         state.month = D.shiftMonthISO(state.month, 1);
+        state.year = Number(state.month.slice(0, 4));
         renderMainView();
         break;
       case "prev-year":
@@ -2764,12 +3868,19 @@
         }
         break;
       }
-      case "delete-expense":
+      case "delete-expense": {
+        const removed = db.expenses.find((e) => Number(e.id) === id);
+        if (!removed) break;
         db.expenses = db.expenses.filter((e) => Number(e.id) !== id);
         persist();
         renderAll();
-        showToast("Gasto eliminado");
+        showUndoToast(`Gasto "${removed.description}" eliminado`, () => {
+          db.expenses.push(removed);
+          persist();
+          renderAll();
+        });
         break;
+      }
       case "export-csv":
         exportCurrentMonthCSV();
         break;
@@ -2785,12 +3896,19 @@
         }
         break;
       }
-      case "delete-budget":
+      case "delete-budget": {
+        const removed = db.budgets.find((x) => Number(x.id) === id);
+        if (!removed) break;
         db.budgets = db.budgets.filter((x) => Number(x.id) !== id);
         persist();
         renderAll();
-        showToast("Presupuesto eliminado");
+        showUndoToast("Presupuesto eliminado", () => {
+          db.budgets.push(removed);
+          persist();
+          renderAll();
+        });
         break;
+      }
       case "duplicate-budgets": {
         const prevYm = D.shiftMonthISO(state.month, -1);
         const prevList = db.budgets.filter((b) => b.month === prevYm);
@@ -2823,12 +3941,26 @@
         }
         break;
       }
-      case "delete-card":
-        db.creditCards = db.creditCards.filter((c) => Number(c.id) !== id);
-        persist();
-        renderAll();
-        showToast("Tarjeta eliminada");
+      case "delete-card": {
+        const card = db.creditCards.find((c) => Number(c.id) === id);
+        if (!card) break;
+        const linkedCount = db.expenses.filter((e) => Number(e.creditCardId) === id).length;
+        openConfirmModal({
+          title: `Eliminar tarjeta "${card.name}"`,
+          body: linkedCount > 0
+            ? `Esta tarjeta tiene ${linkedCount} gastos históricos asociados. Los gastos se conservarán, pero quedarán desvinculados de esta tarjeta.`
+            : "¿Confirmas que deseas eliminar esta tarjeta de crédito en todos tus dispositivos?",
+          confirmLabel: "Eliminar tarjeta",
+          onConfirm: () => {
+            db.creditCards = db.creditCards.filter((c) => Number(c.id) !== id);
+            db.expenses = db.expenses.map((e) => (Number(e.creditCardId) === id ? { ...e, creditCardId: null } : e));
+            db.recurringItems = (db.recurringItems || []).map((r) => (Number(r.creditCardId) === id ? { ...r, creditCardId: null } : r));
+            persist();
+            showToast("Tarjeta eliminada");
+          }
+        });
         break;
+      }
       case "open-debt-modal":
         state.modal = { type: "debt", data: {} };
         renderModal();
@@ -2841,23 +3973,48 @@
         }
         break;
       }
-      case "delete-debt":
-        db.debts = db.debts.filter((d) => Number(d.id) !== id);
-        db.debtPayments = db.debtPayments.filter((p) => Number(p.debtId) !== id);
-        persist();
-        renderAll();
-        showToast("Préstamo eliminado");
+      case "delete-debt": {
+        const debt = db.debts.find((d) => Number(d.id) === id);
+        if (!debt) break;
+        const payCount = db.debtPayments.filter((p) => Number(p.debtId) === id).length;
+        openConfirmModal({
+          title: `Eliminar préstamo "${debt.name}"`,
+          body: `Esta acción eliminará el préstamo${payCount > 0 ? ` junto con sus ${payCount} abonos históricos` : ""} en todos tus dispositivos.`,
+          confirmLabel: "Sí, eliminar préstamo",
+          onConfirm: () => {
+            db.debts = db.debts.filter((d) => Number(d.id) !== id);
+            db.debtPayments = db.debtPayments.filter((p) => Number(p.debtId) !== id);
+            persist();
+            showToast("Préstamo eliminado");
+          }
+        });
         break;
+      }
       case "open-debt-payment-modal":
         state.modal = { type: "debt-payment", data: { debtId: id } };
         renderModal();
         break;
-      case "delete-debt-payment":
+      case "edit-debt-payment": {
+        const pay = db.debtPayments.find((p) => Number(p.id) === id);
+        if (pay) {
+          state.modal = { type: "debt-payment", data: { editing: pay, debtId: pay.debtId } };
+          renderModal();
+        }
+        break;
+      }
+      case "delete-debt-payment": {
+        const removed = db.debtPayments.find((p) => Number(p.id) === id);
+        if (!removed) break;
         db.debtPayments = db.debtPayments.filter((p) => Number(p.id) !== id);
         persist();
         renderAll();
-        showToast("Pago eliminado y saldo recalculado");
+        showUndoToast("Abono eliminado y saldo recalculado", () => {
+          db.debtPayments.push(removed);
+          persist();
+          renderAll();
+        });
         break;
+      }
       case "toggle-amort":
         state.expandedAmortDebtIds[id] = !state.expandedAmortDebtIds[id];
         renderMainView();
@@ -2879,9 +4036,11 @@
         break;
       }
       case "delete-category": {
-        const used = db.expenses.some((e) => Number(e.categoryId) === id);
-        if (used) {
-          showToast("Solo puedes eliminar categorías sin gastos asociados");
+        const usedInExp = db.expenses.some((e) => Number(e.categoryId) === id);
+        const usedInBud = db.budgets.some((b) => Number(b.categoryId) === id);
+        const usedInRec = (db.recurringItems || []).some((r) => Number(r.categoryId) === id);
+        if (usedInExp || usedInBud || usedInRec) {
+          showToast("No puedes eliminar una categoría con gastos, presupuestos o recurrentes asociados");
           return;
         }
         db.categories = db.categories
@@ -2914,22 +4073,49 @@
         }
         break;
       }
-      case "delete-savings-acc":
-        db.savingsAccounts = db.savingsAccounts.filter((a) => Number(a.id) !== id);
-        persist();
-        renderAll();
-        showToast("Cuenta eliminada");
+      case "delete-savings-acc": {
+        const acc = db.savingsAccounts.find((a) => Number(a.id) === id);
+        if (!acc) break;
+        openConfirmModal({
+          title: `Eliminar cuenta "${acc.name}"`,
+          body: "Se eliminará la cuenta de ahorro y se desvinculará de las metas asociadas.",
+          confirmLabel: "Eliminar cuenta",
+          onConfirm: () => {
+            db.savingsAccounts = db.savingsAccounts.filter((a) => Number(a.id) !== id);
+            db.savingsGoals = db.savingsGoals.map((g) => (Number(g.accountId) === id ? { ...g, accountId: null } : g));
+            persist();
+            showToast("Cuenta eliminada");
+          }
+        });
         break;
+      }
       case "open-savings-goal-modal":
         state.modal = { type: "savings-goal", data: {} };
         renderModal();
         break;
-      case "delete-savings-goal":
-        db.savingsGoals = db.savingsGoals.filter((g) => Number(g.id) !== id);
-        persist();
-        renderAll();
-        showToast("Meta eliminada");
+      case "edit-savings-goal": {
+        const goal = db.savingsGoals.find((g) => Number(g.id) === id);
+        if (goal) {
+          state.modal = { type: "savings-goal", data: { editing: goal } };
+          renderModal();
+        }
         break;
+      }
+      case "delete-savings-goal": {
+        const goal = db.savingsGoals.find((g) => Number(g.id) === id);
+        if (!goal) break;
+        openConfirmModal({
+          title: `Eliminar meta "${goal.name}"`,
+          body: "Se eliminará el seguimiento de esta meta (el saldo de tus cuentas de ahorro no se verá afectado).",
+          confirmLabel: "Eliminar meta",
+          onConfirm: () => {
+            db.savingsGoals = db.savingsGoals.filter((g) => Number(g.id) !== id);
+            persist();
+            showToast("Meta eliminada");
+          }
+        });
+        break;
+      }
       case "open-savings-tx-modal":
         if (db.savingsAccounts.length === 0) {
           showToast("Primero crea una cuenta de ahorro");
@@ -2938,17 +4124,66 @@
         state.modal = { type: "savings-tx", data: {} };
         renderModal();
         break;
+      case "delete-savings-tx": {
+        const tx = db.savingsTransactions.find((t) => Number(t.id) === id);
+        if (!tx) break;
+        const reverseSign = tx.type === "deposit" ? -1 : 1;
+        const amt = Number(tx.amount || 0);
+        db.savingsTransactions = db.savingsTransactions.filter((t) => Number(t.id) !== id);
+        db.savingsAccounts = db.savingsAccounts.map((a) =>
+          Number(a.id) === Number(tx.accountId) ? { ...a, balance: Math.max(0, Number(a.balance) + reverseSign * amt) } : a
+        );
+        if (tx.goalId) {
+          db.savingsGoals = db.savingsGoals.map((g) =>
+            Number(g.id) === Number(tx.goalId) ? { ...g, currentAmount: Math.max(0, Number(g.currentAmount) + reverseSign * amt) } : g
+          );
+        }
+        persist();
+        renderAll();
+        showUndoToast("Movimiento revertido y saldo ajustado", () => {
+          db.savingsTransactions.push(tx);
+          db.savingsAccounts = db.savingsAccounts.map((a) =>
+            Number(a.id) === Number(tx.accountId) ? { ...a, balance: Math.max(0, Number(a.balance) - reverseSign * amt) } : a
+          );
+          if (tx.goalId) {
+            db.savingsGoals = db.savingsGoals.map((g) =>
+              Number(g.id) === Number(tx.goalId) ? { ...g, currentAmount: Math.max(0, Number(g.currentAmount) - reverseSign * amt) } : g
+            );
+          }
+          persist();
+          renderAll();
+        });
+        break;
+      }
       case "open-income-source-modal":
         state.modal = { type: "income-source", data: {} };
         renderModal();
         break;
-      case "delete-income-source":
-        db.incomeSources = db.incomeSources.filter((s) => Number(s.id) !== id);
-        db.incomeEntries = db.incomeEntries.filter((e) => Number(e.sourceId) !== id);
-        persist();
-        renderAll();
-        showToast("Fuente eliminada");
+      case "edit-income-source": {
+        const src = db.incomeSources.find((s) => Number(s.id) === id);
+        if (src) {
+          state.modal = { type: "income-source", data: { editing: src } };
+          renderModal();
+        }
         break;
+      }
+      case "delete-income-source": {
+        const src = db.incomeSources.find((s) => Number(s.id) === id);
+        if (!src) break;
+        const entryCount = db.incomeEntries.filter((e) => Number(e.sourceId) === id).length;
+        openConfirmModal({
+          title: `Eliminar fuente "${src.name}"`,
+          body: `Esta acción eliminará la fuente${entryCount > 0 ? ` y sus ${entryCount} registros históricos de ingresos` : ""} en todos tus dispositivos.`,
+          confirmLabel: "Sí, eliminar fuente",
+          onConfirm: () => {
+            db.incomeSources = db.incomeSources.filter((s) => Number(s.id) !== id);
+            db.incomeEntries = db.incomeEntries.filter((e) => Number(e.sourceId) !== id);
+            persist();
+            showToast("Fuente eliminada");
+          }
+        });
+        break;
+      }
       case "open-income-entry-modal":
         if (db.incomeSources.length === 0) {
           showToast("Primero crea una fuente de ingreso");
@@ -2957,12 +4192,27 @@
         state.modal = { type: "income-entry", data: {} };
         renderModal();
         break;
-      case "delete-income-entry":
+      case "edit-income-entry": {
+        const en = db.incomeEntries.find((e) => Number(e.id) === id);
+        if (en) {
+          state.modal = { type: "income-entry", data: { editing: en } };
+          renderModal();
+        }
+        break;
+      }
+      case "delete-income-entry": {
+        const removed = db.incomeEntries.find((e) => Number(e.id) === id);
+        if (!removed) break;
         db.incomeEntries = db.incomeEntries.filter((e) => Number(e.id) !== id);
         persist();
         renderAll();
-        showToast("Registro eliminado");
+        showUndoToast("Registro de ingreso eliminado", () => {
+          db.incomeEntries.push(removed);
+          persist();
+          renderAll();
+        });
         break;
+      }
       case "toggle-theme":
         db.settings.theme = db.settings.theme === "dark" ? "light" : "dark";
         persist();
@@ -2990,7 +4240,7 @@
           "Nómade — Control Financiero",
           "Recuerda registrar tus gastos de hoy y aprovechar la ventana de 45 días en tus tarjetas."
         );
-        showToast(sent ? "Notificación enviada al dispositivo" : "Aviso simulado en bandeja (concede permiso en Android)");
+        showToast(sent ? "Notificación enviada al dispositivo" : "🔔 Aviso activo en bandeja inteligente (Nómade)");
         break;
       }
       case "export-backup-json":
@@ -3001,30 +4251,59 @@
         );
         showToast("Respaldo JSON exportado");
         break;
-      case "restore-demo":
-        db = D.buildSeedDatabase();
-        persist();
-        applyTheme();
-        renderAll();
-        showToast("Datos de ejemplo restaurados");
-        break;
       case "clear-all-data":
-        db = {
-          ...D.buildSeedDatabase(),
-          expenses: [],
-          budgets: [],
-          creditCards: [],
-          debts: [],
-          debtPayments: [],
-          savingsAccounts: [],
-          savingsGoals: [],
-          savingsTransactions: [],
-          incomeSources: [],
-          incomeEntries: []
-        };
-        persist();
-        renderAll();
-        showToast("Datos vaciados — listo para empezar de cero");
+      case "restore-demo":
+        openConfirmModal({
+          title: "Vaciar todos los datos financieros",
+          body: "Se eliminarán todos tus gastos, presupuestos, tarjetas, préstamos, ahorros, ingresos y recurrentes en este equipo y en la nube. Exporta un respaldo antes si deseas conservarlos.",
+          confirmLabel: "Sí, vaciar todo",
+          onConfirm: () => {
+            db = {
+              ...D.buildSeedDatabase(),
+              expenses: [],
+              budgets: [],
+              creditCards: [],
+              debts: [],
+              debtPayments: [],
+              savingsAccounts: [],
+              savingsGoals: [],
+              savingsTransactions: [],
+              incomeSources: [],
+              incomeEntries: [],
+              recurringItems: []
+            };
+            persist();
+            showToast("Datos vaciados — listo para empezar de cero");
+          }
+        });
+        break;
+      case "dash-range": {
+        const nextRange = Number(actEl.getAttribute("data-val"));
+        if ([3, 6, 12].includes(nextRange)) {
+          state.dashTrendRange = nextRange;
+          renderMainView();
+        }
+        break;
+      }
+      case "dash-metric": {
+        const nextMetric = String(actEl.getAttribute("data-val") || "gastos");
+        if (["gastos", "ingresos", "balance"].includes(nextMetric)) {
+          state.dashTrendMetric = nextMetric;
+          renderMainView();
+        }
+        break;
+      }
+      case "cal-sim-day": {
+        const nextDay = Number(actEl.getAttribute("data-val"));
+        if (Number.isFinite(nextDay) && nextDay >= 1 && nextDay <= 31) {
+          state.cardSimDay = nextDay;
+          renderMainView();
+        }
+        break;
+      }
+      case "toggle-card-guide":
+        state.cardGuideOpen = !state.cardGuideOpen;
+        renderMainView();
         break;
       case "paste-clipboard-capture": {
         D.NativeBridge.readClipboardText().then((clipText) => {
@@ -3068,18 +4347,14 @@
         break;
       }
       case "undo-auto-expense": {
+        // Fix #1: deshacer siempre sobre la base activa multiusuario para sincronizar con Supabase en Android y Web
         const logId = Number(actEl.getAttribute("data-log-id") || 0);
         const expId = Number(actEl.getAttribute("data-expense-id") || 0);
-        if (D.NativeBridge.isAndroid()) {
-          D.NativeBridge.undoAutoCapturedExpense(logId, expId);
-          db = D.loadDB();
-        } else {
-          db.expenses = (db.expenses || []).filter((e) => Number(e.id) !== expId);
-          db.autoCaptureLog = (db.autoCaptureLog || []).map((l) =>
-            Number(l.id) === logId ? { ...l, status: "undone" } : l
-          );
-          persist();
-        }
+        db.expenses = (db.expenses || []).filter((e) => Number(e.id) !== expId);
+        db.autoCaptureLog = (db.autoCaptureLog || []).map((l) =>
+          Number(l.id) === logId ? { ...l, status: "undone" } : l
+        );
+        persist();
         renderAll();
         showToast("Gasto automático deshecho");
         break;
@@ -3092,24 +4367,56 @@
     }
   });
 
+  function findLatestActiveMonth(targetDb) {
+    const months = [];
+    (targetDb.expenses || []).forEach((e) => { if (e && e.date) months.push(String(e.date).slice(0, 7)); });
+    (targetDb.incomeEntries || []).forEach((i) => { if (i && i.date) months.push(String(i.date).slice(0, 7)); });
+    (targetDb.budgets || []).forEach((b) => { if (b && b.month) months.push(String(b.month).slice(0, 7)); });
+    const valid = months.filter((m) => /^\d{4}-\d{2}$/.test(m));
+    if (!valid.length) return D.getCurrentMonthISO();
+    valid.sort((a, b) => b.localeCompare(a));
+    return valid[0];
+  }
+
+  function hasMonthData(targetDb, ym) {
+    return (targetDb.expenses || []).some((e) => String(e.date || "").startsWith(ym)) ||
+      (targetDb.incomeEntries || []).some((i) => String(i.date || "").startsWith(ym)) ||
+      (targetDb.budgets || []).some((b) => String(b.month || "").startsWith(ym));
+  }
+
+  window.__nomadeShowSyncToast = showToast;
   window.__getNomadeDatabase = () => db;
   window.__applyCloudDatabase = (nextDb, opts) => {
     if (!nextDb || typeof nextDb !== "object") return;
+    const o = opts || {};
     const isModern = Array.isArray(nextDb.categories) && Array.isArray(nextDb.expenses) && nextDb.settings;
     db = isModern ? nextDb : (D.normalizeReplitDump ? (D.normalizeReplitDump(nextDb) || nextDb) : nextDb);
     if (nextDb._cloudUpdatedAt) db._cloudUpdatedAt = nextDb._cloudUpdatedAt;
-    D.saveDB(db, { skipCloud: !(opts && opts.pushAfterImport) });
+    D.saveDB(db, {
+      skipCloud: !o.pushAfterImport,
+      markAllDirty: Boolean(o.markAllDirty || o.pushAfterImport)
+    });
+    if (o.fromCloud && !hasMonthData(db, state.month)) {
+      const latest = findLatestActiveMonth(db);
+      if (hasMonthData(db, latest)) {
+        state.month = latest;
+        state.year = Number(latest.slice(0, 4));
+      }
+    }
     applyTheme();
     renderAll();
+    if (o.fromCloud && o.pulledChanges > 0 && !o.initialLogin) {
+      const n = Number(o.pulledChanges);
+      showToast(`Nube sincronizada · ${n} ${n === 1 ? "cambio actualizado" : "cambios actualizados"}`);
+    }
   };
 
   window.__reloadNomadeForCurrentUser = (doInitialCloudSync) => {
     db = D.loadDB();
-    const latestMonth = (db.expenses && db.expenses.length > 0)
-      ? [...db.expenses].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")))[0].date.slice(0, 7)
-      : D.getCurrentMonthISO();
-    state.month = latestMonth;
-    state.year = Number(latestMonth.slice(0, 4));
+    const curYm = D.getCurrentMonthISO();
+    const activeMonth = hasMonthData(db, curYm) ? curYm : findLatestActiveMonth(db);
+    state.month = activeMonth;
+    state.year = Number(activeMonth.slice(0, 4));
     applyTheme();
     renderAll();
     if (doInitialCloudSync && window.NomadeCloud && window.NomadeCloud.isCloudConfigured() && window.NomadeCloud.getSession() && navigator.onLine) {
