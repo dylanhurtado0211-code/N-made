@@ -144,6 +144,163 @@
     };
   }
 
+  const DEFAULT_FIT_GROUPS = [
+    "Pecho",
+    "Espalda",
+    "Hombros",
+    "Pierna",
+    "Bíceps",
+    "Tríceps",
+    "Core",
+    "Cardio"
+  ];
+
+  function defaultLifeOS() {
+    return {
+      tasks: [],
+      habits: [],
+      pomodoro: { date: "", count: 0 },
+      fitGroups: [...DEFAULT_FIT_GROUPS],
+      fitTemplates: [],
+      fitSchedule: {}
+    };
+  }
+
+  function sanitizeFitItem(it) {
+    if (!it || typeof it !== "object") return null;
+    const rawType = String(it.type || "pesas").toLowerCase();
+    const type = rawType === "cardio" || rawType === "corporal" ? rawType : "pesas";
+    const name = String(it.name || "").trim();
+    if (!name) return null;
+    if (type === "cardio") {
+      return {
+        type: "cardio",
+        name,
+        mins: Math.max(1, Math.min(480, Number(it.mins || 30))),
+        meta: String(it.meta || "").trim(),
+        done: Boolean(it.done)
+      };
+    }
+    const rawSets = Array.isArray(it.sets) && it.sets.length ? it.sets : [{ w: 20, r: 10, done: false }];
+    if (type === "corporal") {
+      return {
+        type: "corporal",
+        name,
+        sets: rawSets.slice(0, 20).map((s) => ({
+          r: Math.max(1, Math.min(500, Number(s?.r || 12))),
+          done: Boolean(s?.done)
+        }))
+      };
+    }
+    return {
+      type: "pesas",
+      name,
+      sets: rawSets.slice(0, 20).map((s) => ({
+        w: Math.max(0, Math.min(1000, Number(s?.w || 0))),
+        r: Math.max(1, Math.min(200, Number(s?.r || 10))),
+        done: Boolean(s?.done)
+      }))
+    };
+  }
+
+  function normalizeLifeOS(raw) {
+    const def = defaultLifeOS();
+    if (!raw || typeof raw !== "object") return def;
+
+    const tasks = Array.isArray(raw.tasks)
+      ? raw.tasks
+          .filter((t) => t && typeof t === "object" && String(t.title || "").trim())
+          .map((t, i) => {
+            const area = String(t.area || "laboral").toLowerCase() === "personal" ? "personal" : "laboral";
+            const pr = String(t.priority || "media").toLowerCase();
+            const priority = pr === "alta" || pr === "baja" ? pr : "media";
+            const dStr = String(t.date || getTodayISO()).slice(0, 10);
+            const date = /^\d{4}-\d{2}-\d{2}$/.test(dStr) ? dStr : getTodayISO();
+            return {
+              id: Number(t.id ?? i + 1),
+              title: String(t.title).trim(),
+              area,
+              date,
+              priority,
+              done: Boolean(t.done)
+            };
+          })
+      : [];
+
+    const habits = Array.isArray(raw.habits)
+      ? raw.habits
+          .filter((h) => h && typeof h === "object" && String(h.name || "").trim())
+          .map((h, i) => {
+            const completedDates = {};
+            if (h.completedDates && typeof h.completedDates === "object" && !Array.isArray(h.completedDates)) {
+              Object.keys(h.completedDates).forEach((k) => {
+                if (/^\d{4}-\d{2}-\d{2}$/.test(k) && h.completedDates[k]) {
+                  completedDates[k] = true;
+                }
+              });
+            } else if (Array.isArray(h.days) && h.days.length === 7) {
+              const now = new Date();
+              h.days.forEach((v, idx) => {
+                if (v) {
+                  const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (6 - idx));
+                  const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+                  completedDates[iso] = true;
+                }
+              });
+            }
+            const cat = ["Salud", "Personal", "Laboral", "Finanzas"].includes(String(h.cat)) ? String(h.cat) : "Personal";
+            return {
+              id: String(h.id || `hab_${i + 1}`),
+              name: String(h.name).trim(),
+              cat,
+              completedDates
+            };
+          })
+      : [];
+
+    const pomodoro = {
+      date: typeof raw.pomodoro?.date === "string" ? raw.pomodoro.date.slice(0, 10) : "",
+      count: Math.max(0, Math.min(99, parseInt(raw.pomodoro?.count || 0, 10) || 0))
+    };
+
+    const fitGroups = Array.isArray(raw.fitGroups)
+      ? Array.from(new Set(raw.fitGroups.map((g) => String(g || "").trim()).filter(Boolean)))
+      : [...DEFAULT_FIT_GROUPS];
+
+    const fitTemplates = Array.isArray(raw.fitTemplates)
+      ? raw.fitTemplates
+          .filter((t) => t && typeof t === "object" && String(t.name || "").trim())
+          .map((t, i) => ({
+            id: String(t.id || `tpl_${i + 1}`),
+            name: String(t.name).trim(),
+            groups: Array.isArray(t.groups)
+              ? Array.from(new Set(t.groups.map((g) => String(g || "").trim()).filter(Boolean)))
+              : [],
+            items: (Array.isArray(t.items) ? t.items : []).map(sanitizeFitItem).filter(Boolean)
+          }))
+      : [];
+
+    const fitSchedule = {};
+    if (raw.fitSchedule && typeof raw.fitSchedule === "object" && !Array.isArray(raw.fitSchedule)) {
+      Object.entries(raw.fitSchedule).forEach(([iso, entry]) => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(iso) || !entry || typeof entry !== "object") return;
+        const name = String(entry.name || "").trim();
+        if (!name) return;
+        fitSchedule[iso] = {
+          templateId: String(entry.templateId || ""),
+          name,
+          groups: Array.isArray(entry.groups)
+            ? Array.from(new Set(entry.groups.map((g) => String(g || "").trim()).filter(Boolean)))
+            : [],
+          completed: Boolean(entry.completed),
+          items: (Array.isArray(entry.items) ? entry.items : []).map(sanitizeFitItem).filter(Boolean)
+        };
+      });
+    }
+
+    return { tasks, habits, pomodoro, fitGroups, fitTemplates, fitSchedule };
+  }
+
   function buildSeedDatabase() {
     if (typeof window !== "undefined" && window.__REPLIT_SEED_DB__) {
       return normalizeReplitDump(window.__REPLIT_SEED_DB__);
@@ -164,6 +321,7 @@
       incomeEntries: [],
       autoCaptureLog: [],
       recurringItems: [],
+      lifeOS: defaultLifeOS(),
       nextId: 500
     };
   }
@@ -307,6 +465,7 @@
       incomeEntries,
       autoCaptureLog: pick("autoCaptureLog", "auto_capture_log"),
       recurringItems: Array.isArray(raw.recurringItems) ? raw.recurringItems : [],
+      lifeOS: normalizeLifeOS(raw.lifeOS),
       nextId: Number(raw.nextId || 2000)
     };
   }
@@ -316,6 +475,7 @@
     if (!parsed.settings) parsed.settings = defaultSettings();
     if (!Array.isArray(parsed.recurringItems)) parsed.recurringItems = [];
     if (!Array.isArray(parsed.autoCaptureLog)) parsed.autoCaptureLog = [];
+    parsed.lifeOS = normalizeLifeOS(parsed.lifeOS);
     if (parsed.settings.paletteVersion !== "mono_v8") {
       parsed.settings = { ...defaultSettings(), ...parsed.settings, theme: "dark", paletteVersion: "mono_v8" };
       if (Array.isArray(parsed.categories)) {
@@ -364,6 +524,7 @@
       incomeEntries: [],
       autoCaptureLog: [],
       recurringItems: [],
+      lifeOS: defaultLifeOS(),
       nextId: 500
     };
   }
@@ -1456,6 +1617,8 @@
     shiftMonthISO,
     daysInMonth,
     buildDefaultCategories,
+    defaultLifeOS,
+    normalizeLifeOS,
     buildSeedDatabase,
     normalizeReplitDump,
     loadDB,

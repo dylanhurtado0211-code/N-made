@@ -1,5 +1,5 @@
 /* ============================================================================
- * NÓMADE v2.2.1 — Motor Automático Multidispositivo (Web · Android APK · iPhone)
+ * NÓMADE v3.0.0 — Motor Automático Multidispositivo (Web · Android APK · iPhone)
  * Cola explícita por registro (cero pérdida) + Pull paralelo + 401 auto-refresh
  * Aislamiento por user_id + Monetización lista (inactiva) + Ley 1581 / AES-256
  * ============================================================================ */
@@ -34,7 +34,7 @@
     const anonKey = String(sb.anonKey || "").trim();
     const billing = c.billing || { enabled: false, enforceLimits: false, provider: "none", plans: {} };
     return {
-      appVersion: c.appVersion || "2.2.1",
+      appVersion: c.appVersion || "3.0.0",
       privacyVersion: c.privacyVersion || "2026-12-05",
       termsVersion: c.termsVersion || "2026-12-05",
       androidOAuthRedirect: c.androidOAuthRedirect || "com.misgastos.finanzas://auth-callback",
@@ -904,14 +904,18 @@
       enableCardAlerts: dbObj?.settings?.enableCardAlerts !== false,
       enableFinancialTips: dbObj?.settings?.enableFinancialTips !== false
     };
+    const lifeOS = (typeof window !== "undefined" && window.MisGastosData && typeof window.MisGastosData.normalizeLifeOS === "function")
+      ? window.MisGastosData.normalizeLifeOS(dbObj?.lifeOS)
+      : (dbObj?.lifeOS || null);
     return {
       ...basePrefs,
       __nomadeMeta: {
-        v: 1,
+        v: 2,
         recurringItems,
         cardExtras,
         expenseInstallments,
-        uiPrefs
+        uiPrefs,
+        lifeOS
       }
     };
   }
@@ -1090,6 +1094,31 @@
             const nextTips = __nomadeMeta.uiPrefs.enableFinancialTips !== false;
             if (nextDb.settings.enableCardAlerts !== nextCardAl) { nextDb.settings.enableCardAlerts = nextCardAl; changed = true; }
             if (nextDb.settings.enableFinancialTips !== nextTips) { nextDb.settings.enableFinancialTips = nextTips; changed = true; }
+          }
+          if (__nomadeMeta.lifeOS && typeof __nomadeMeta.lifeOS === "object") {
+            const normLife = (typeof window !== "undefined" && window.MisGastosData && typeof window.MisGastosData.normalizeLifeOS === "function")
+              ? window.MisGastosData.normalizeLifeOS(__nomadeMeta.lifeOS)
+              : __nomadeMeta.lifeOS;
+            const curLife = (typeof window !== "undefined" && window.MisGastosData && typeof window.MisGastosData.normalizeLifeOS === "function")
+              ? window.MisGastosData.normalizeLifeOS(nextDb.lifeOS)
+              : (nextDb.lifeOS || {});
+            if (JSON.stringify(curLife) !== JSON.stringify(normLife)) {
+              nextDb.lifeOS = normLife;
+              changed = true;
+              pulledChanges++;
+            }
+          } else {
+            const localLife = nextDb.lifeOS;
+            const hasLocalLife = localLife && (
+              (Array.isArray(localLife.tasks) && localLife.tasks.length > 0) ||
+              (Array.isArray(localLife.habits) && localLife.habits.length > 0) ||
+              (Array.isArray(localLife.fitTemplates) && localLife.fitTemplates.length > 0) ||
+              (localLife.fitSchedule && Object.keys(localLife.fitSchedule).length > 0)
+            );
+            if (hasLocalLife) {
+              dirty.profileDirtyAt = orphanNow;
+              orphanedCount++;
+            }
           }
         }
         if (JSON.stringify(nextDb.settings.autoCapturePrefs || {}) !== JSON.stringify(cleanPrefs)) {

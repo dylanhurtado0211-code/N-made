@@ -186,7 +186,7 @@
           </div>
           <div>
             <div class="auth-brand-title">NÓMADE</div>
-            <div class="auth-brand-sub">Finanzas Personales · Cuenta Privada</div>
+            <div class="auth-brand-sub">Control Personal 360° · Cuenta Privada</div>
           </div>
         </div>
 

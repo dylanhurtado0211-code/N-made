@@ -58,7 +58,7 @@
   --radius-lg: 16px;
   --radius-full: 9999px;
   --rail-width: 58px;
-  --drawer-width: 236px;
+  --drawer-width: 262px;
   --header-height: 54px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -455,8 +455,10 @@ html, body {
 .topbar-title-group {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
+  flex: 1;
+  overflow: hidden;
 }
 
 .topbar-logo-mark {
@@ -474,6 +476,7 @@ html, body {
   font-weight: 800;
   letter-spacing: 0.1em;
   color: var(--text);
+  flex-shrink: 0;
 }
 
 .topbar-section {
@@ -486,12 +489,36 @@ html, body {
   border-radius: var(--radius-full);
   letter-spacing: 0.02em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .topbar-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 440px) {
+  .mobile-topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .topbar-logo-mark {
+    display: none;
+  }
+  .topbar-title-group {
+    gap: 6px;
+  }
+  .topbar-actions {
+    gap: 2px;
+  }
+  .topbar-actions .btn-icon {
+    width: 32px;
+    height: 32px;
+  }
 }
 
 .main-area {
@@ -2163,7 +2190,7 @@ body.intro-active .app-shell {
 
 body.intro-revealed .auth-gate,
 body.intro-revealed .app-shell {
-  transform: scale(1);
+  transform: none;
   opacity: 1;
   transition: transform 0.72s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.6s ease;
 }
@@ -3011,6 +3038,1305 @@ body.intro-revealed .app-shell {
     break-inside: avoid;
   }
 }
+
+/* ============================================================================
+ * NÓMADE v3.0.0 — SUBMENÚS POR PILAR + PULSO 360° + TAREAS/HÁBITOS + FITNESS
+ * - Negro Puro (#050506) para Pulso 360°, Tareas/Hábitos y Vida Fitness
+ * - Tareas y Hábitos: Ámbar (#E88B3A) y Arena (#F3C376)
+ * - Vida Fitness: Salvia Botánico (3 verdes marcados: Bosque, Esmeralda, Menta)
+ * - Cero colisión con módulos financieros v2.3.0 (prefijo .los-)
+ * ============================================================================ */
+:root,
+[data-theme="dark"] {
+  --los-canvas: #050506;
+  --los-surface: #0f1013;
+  --los-surface-soft: rgba(255, 255, 255, 0.045);
+  --los-surface-hover: rgba(255, 255, 255, 0.085);
+  --los-hairline: rgba(255, 255, 255, 0.085);
+  --los-ink: #f5f5f7;
+  --los-ink-2: #a8adb8;
+  --los-ink-3: #767c8a;
+  --los-shadow: 0 20px 48px -20px rgba(0, 0, 0, 0.9);
+
+  --los-amber: #e88b3a;
+  --los-amber-soft: rgba(232, 139, 58, 0.16);
+  --los-amber-glow: rgba(232, 139, 58, 0.17);
+  --los-sand: #f3c376;
+  --los-amber-ink: #130b04;
+
+  --los-fit-forest: #083b2b;
+  --los-fit-forest-border: #147353;
+  --los-fit-emerald: #10b981;
+  --los-fit-mint: #86efac;
+  --los-fit-glow: rgba(16, 185, 129, 0.2);
+  --los-fit-ink: #031d13;
+  --los-ring-fin: #e4e4e7;
+  --los-ring-track: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="light"] {
+  --los-canvas: #f1f1f3;
+  --los-surface: #ffffff;
+  --los-surface-soft: rgba(17, 17, 19, 0.045);
+  --los-surface-hover: rgba(17, 17, 19, 0.08);
+  --los-hairline: #dcdce2;
+  --los-ink: #111113;
+  --los-ink-2: #3f3f46;
+  --los-ink-3: #6b6b76;
+  --los-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.12);
+
+  --los-amber: #c96a16;
+  --los-amber-soft: rgba(201, 106, 22, 0.14);
+  --los-amber-glow: rgba(201, 106, 22, 0.08);
+  --los-sand: #9a520b;
+  --los-amber-ink: #ffffff;
+
+  --los-fit-forest: #d9f3e8;
+  --los-fit-forest-border: #10b981;
+  --los-fit-emerald: #059669;
+  --los-fit-mint: #065f46;
+  --los-fit-glow: rgba(5, 150, 105, 0.08);
+  --los-fit-ink: #ffffff;
+  --los-ring-fin: #18181b;
+  --los-ring-track: rgba(17, 17, 19, 0.09);
+}
+
+/* Fondo negro puro con halo sutil por pilar en modo oscuro */
+[data-theme="dark"] body[data-pillar-theme="pulso"],
+[data-theme="dark"] body[data-pillar-theme="tasks"],
+[data-theme="dark"] body[data-pillar-theme="fitness"] {
+  background: var(--los-canvas);
+}
+
+[data-theme="dark"] body[data-pillar-theme="tasks"]::before,
+[data-theme="dark"] body[data-pillar-theme="fitness"]::before,
+[data-theme="dark"] body[data-pillar-theme="pulso"]::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+[data-theme="dark"] body[data-pillar-theme="tasks"]::before {
+  background: radial-gradient(620px 340px at 84% -6%, var(--los-amber-glow), transparent 70%);
+}
+
+[data-theme="dark"] body[data-pillar-theme="fitness"]::before {
+  background:
+    radial-gradient(620px 360px at 84% -6%, var(--los-fit-glow), transparent 70%),
+    radial-gradient(460px 300px at 14% 92%, rgba(8, 59, 43, 0.45), transparent 72%);
+}
+
+[data-theme="dark"] body[data-pillar-theme="pulso"]::before {
+  background:
+    radial-gradient(540px 320px at 18% -4%, rgba(232, 139, 58, 0.11), transparent 68%),
+    radial-gradient(540px 320px at 86% -4%, rgba(16, 185, 129, 0.12), transparent 68%),
+    radial-gradient(480px 300px at 50% 100%, rgba(228, 228, 231, 0.05), transparent 70%);
+}
+
+.app-shell {
+  z-index: 1;
+}
+
+/* ---- SIDEBAR CON SUBMENÚS PLEGABLES POR PILAR ---- */
+.left-rail {
+  overflow: hidden;
+}
+
+.nav-list {
+  gap: 8px;
+  padding: 12px 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.rail-footer {
+  flex-shrink: 0;
+}
+
+.nav-pill-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e4e4e7;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.nav-pill-top:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+
+.nav-pill-top.active {
+  background: linear-gradient(135deg, #f5f5f7, #d4d4d8);
+  border-color: transparent;
+  color: #09090b;
+  font-weight: 800;
+}
+
+.nav-pill-top.active .nav-pill-count {
+  background: rgba(0, 0, 0, 0.18);
+  color: #09090b;
+}
+
+.nav-pillar {
+  padding: 5px;
+  border-radius: 15px;
+  background: #0c0d10;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.nav-pillar.fit-pillar {
+  background: linear-gradient(180deg, rgba(8, 59, 43, 0.42) 0%, #0a0e0c 100%);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.nav-pillar-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 9px;
+  border: none;
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nav-pillar-head:hover {
+  color: #ffffff;
+}
+
+.nav-pillar-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nav-pillar-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.nav-pillar-chev {
+  color: #7c7c87;
+  font-size: 11px;
+  transition: transform 0.18s ease;
+  flex-shrink: 0;
+}
+
+.nav-pillar-head[aria-expanded="true"] .nav-pillar-chev {
+  transform: rotate(90deg);
+}
+
+.nav-pillar-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 1px 3px;
+}
+
+.nav-pillar-items.is-collapsed {
+  display: none;
+}
+
+.nav-sub-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sidebar-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.nav-sub-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+}
+
+.nav-sub-item.amber-nav.active {
+  background: linear-gradient(135deg, #e88b3a, #f3c376);
+  color: #130b04;
+  font-weight: 800;
+}
+
+.nav-sub-item.fit-nav.active {
+  background: linear-gradient(135deg, #10b981, #86efac);
+  color: #031d13;
+  font-weight: 800;
+}
+
+.nav-sub-item.active .nav-pill-count {
+  background: rgba(0, 0, 0, 0.2);
+  color: inherit;
+}
+
+.nav-pill-count {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  background: rgba(255, 255, 255, 0.08);
+  color: #c8cbd4;
+  flex-shrink: 0;
+}
+
+.nav-pillar .nav-item {
+  height: 36px;
+  padding: 0 10px;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.nav-pillar .nav-item svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* ---- LIFE OS LAYOUT Y TIPOGRAFÍA ---- */
+.los-wrap {
+  width: 100%;
+  color: var(--los-ink);
+}
+
+.los-stack-lg { display: flex; flex-direction: column; gap: 20px; }
+.los-stack-md { display: flex; flex-direction: column; gap: 14px; }
+.los-stack-sm { display: flex; flex-direction: column; gap: 8px; }
+.los-row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.los-row-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.los-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+.los-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; align-items: stretch; }
+.los-grid-asym { display: grid; grid-template-columns: 1.38fr 0.92fr; gap: 18px; align-items: start; }
+.los-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; display: inline-block; }
+
+.los-eyebrow {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--los-amber);
+}
+.los-eyebrow.sand { color: var(--los-sand); }
+.los-eyebrow.fit-mint { color: var(--los-fit-mint); }
+.los-eyebrow.fit-em { color: var(--los-fit-emerald); }
+.los-eyebrow.plat { color: var(--los-ink-2); }
+
+.los-display {
+  margin: 4px 0 0;
+  font-size: clamp(23px, 3vw, 31px);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: var(--los-ink);
+}
+
+.los-subtitle {
+  margin: 6px 0 0;
+  color: var(--los-ink-2);
+  font-size: 13.5px;
+}
+
+.los-metric-strip { display: flex; align-items: center; gap: 26px; flex-wrap: wrap; }
+.los-metric-val { font-size: 26px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; }
+.los-metric-lbl { font-size: 12px; color: var(--los-ink-2); margin-top: 2px; }
+
+/* ---- PANELES Y HEROES ---- */
+.los-panel {
+  background: var(--los-surface);
+  border-radius: 22px;
+  padding: 20px 22px;
+  border: 1px solid var(--los-hairline);
+  box-shadow: var(--los-shadow);
+}
+
+.los-hero {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, #121215 0%, #09090b 100%);
+  border-radius: 26px;
+  padding: 24px 26px;
+  border: 1px solid var(--los-hairline);
+  box-shadow: var(--los-shadow);
+}
+
+.los-hero.pulso-hero {
+  background: linear-gradient(135deg, #131419 0%, #0a0b0e 58%, #07080a 100%);
+  border-color: rgba(255, 255, 255, 0.11);
+}
+
+.los-hero.amber-hero::after {
+  content: "";
+  position: absolute;
+  width: 280px;
+  height: 280px;
+  right: -60px;
+  top: -90px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(232, 139, 58, 0.2), transparent 70%);
+  pointer-events: none;
+}
+
+.los-hero.fit-hero {
+  background: linear-gradient(135deg, #083b2b 0%, #0a1511 55%, #070908 100%);
+  border: 1px solid #147353;
+}
+
+.los-panel-fit {
+  background: linear-gradient(180deg, #0d1612 0%, #090b0a 100%);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  border-radius: 22px;
+  padding: 20px 22px;
+  box-shadow: var(--los-shadow);
+}
+
+.los-panel-fit-soft {
+  background: linear-gradient(180deg, rgba(8, 59, 43, 0.36) 0%, #090c0b 100%);
+  border: 1px solid rgba(134, 239, 172, 0.22);
+  border-radius: 22px;
+  padding: 20px 22px;
+  box-shadow: var(--los-shadow);
+}
+
+.los-pillar-card {
+  border-radius: 22px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+  box-shadow: var(--los-shadow);
+}
+
+.los-pillar-card.p-fin {
+  background: linear-gradient(170deg, rgba(228, 228, 231, 0.08) 0%, #0d0e11 46%);
+  border: 1px solid rgba(228, 228, 231, 0.22);
+}
+
+.los-pillar-card.p-tasks {
+  background: linear-gradient(170deg, rgba(232, 139, 58, 0.11) 0%, #0d0d10 46%);
+  border: 1px solid rgba(232, 139, 58, 0.3);
+}
+
+.los-pillar-card.p-fit {
+  background: linear-gradient(170deg, rgba(8, 59, 43, 0.65) 0%, #0a0f0d 52%);
+  border: 1px solid #147353;
+}
+
+.los-bar-track-neutral { width: 100%; height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.los-bar-fill-plat { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #a1a1aa, #f4f4f5); transition: width 0.35s ease; }
+.los-bar-fill-amber { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--los-amber), var(--los-sand)); transition: width 0.35s ease; }
+.los-bar-track-fit { width: 100%; height: 10px; border-radius: 999px; background: var(--los-fit-forest); overflow: hidden; }
+.los-bar-fill-fit { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--los-fit-emerald), var(--los-fit-mint)); transition: width 0.35s ease; }
+
+/* ---- TARJETA 45 DÍAS EN PULSO 360° ---- */
+.los-card45 {
+  background: linear-gradient(125deg, #14151a 0%, #0b0c0f 60%, #101216 100%);
+  border: 1px solid rgba(228, 228, 231, 0.22);
+  border-radius: 24px;
+  padding: 20px 22px;
+  display: grid;
+  grid-template-columns: 270px 1fr;
+  gap: 22px;
+  align-items: center;
+  box-shadow: var(--los-shadow);
+}
+
+.los-mini-cc {
+  position: relative;
+  overflow: hidden;
+  border-radius: 19px;
+  padding: 18px;
+  background: linear-gradient(145deg, #22242c 0%, #111216 58%, #090a0d 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f5f5f7;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 152px;
+  box-shadow: 0 18px 34px -18px rgba(0, 0, 0, 0.95);
+}
+
+.los-mini-cc::after {
+  content: "";
+  position: absolute;
+  width: 150px;
+  height: 150px;
+  right: -45px;
+  top: -55px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.14), transparent 70%);
+  pointer-events: none;
+}
+
+.los-cc-chip {
+  width: 30px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #e4e4e7, #71717a);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.los-cc-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #f4f4f5;
+  color: #09090b;
+  font-size: 10.5px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+}
+
+.los-cc-rank-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 12.5px;
+}
+
+.los-cc-rank-row.winner {
+  background: rgba(228, 228, 231, 0.09);
+  border-color: rgba(228, 228, 231, 0.34);
+}
+
+.los-sim-pill {
+  padding: 4px 10px !important;
+  font-size: 11px !important;
+}
+
+.los-sim-pill[data-active="true"] {
+  background: #f4f4f5 !important;
+  color: #09090b !important;
+  border-color: transparent !important;
+  font-weight: 800 !important;
+}
+
+/* ---- BOTONES, PILLS E INPUTS LIFE OS ---- */
+.los-mode-switch {
+  display: inline-flex;
+  padding: 5px;
+  border-radius: 999px;
+  background: #101115;
+  border: 1px solid var(--los-hairline);
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.los-mode-tab {
+  padding: 9px 18px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--los-ink-2);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: all 0.18s ease;
+}
+
+.los-mode-tab[data-active="true"] {
+  background: linear-gradient(135deg, var(--los-amber), var(--los-sand));
+  color: var(--los-amber-ink);
+}
+
+.los-mode-badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.los-mode-tab[data-active="true"] .los-mode-badge {
+  background: rgba(0, 0, 0, 0.2);
+  color: inherit;
+}
+
+.los-seg-group {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--los-surface-soft);
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.los-seg-btn {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--los-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.los-seg-btn[data-active="true"] {
+  background: var(--los-amber);
+  color: var(--los-amber-ink);
+  font-weight: 700;
+}
+
+.los-btn-amber {
+  padding: 9px 18px;
+  border-radius: 999px;
+  border: none;
+  background: linear-gradient(135deg, var(--los-amber), var(--los-sand));
+  color: var(--los-amber-ink);
+  font-size: 12.5px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.los-btn-fit {
+  padding: 9px 18px;
+  border-radius: 999px;
+  border: none;
+  background: linear-gradient(135deg, var(--los-fit-emerald), var(--los-fit-mint));
+  color: var(--los-fit-ink);
+  font-size: 12.5px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.los-btn-soft {
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--los-hairline);
+  background: var(--los-surface-soft);
+  color: var(--los-ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.los-btn-soft:hover { background: var(--los-surface-hover); }
+.los-btn-soft.is-amber-on {
+  background: var(--los-amber);
+  color: var(--los-amber-ink);
+  border-color: transparent;
+  font-weight: 800;
+}
+.los-btn-soft.fit-choice[data-active="true"] {
+  background: var(--los-fit-forest);
+  border-color: var(--los-fit-emerald);
+  color: var(--los-fit-mint);
+  font-weight: 800;
+}
+.los-btn-soft.fit-choice-bright[data-active="true"] {
+  background: var(--los-fit-emerald);
+  border-color: var(--los-fit-emerald);
+  color: var(--los-fit-ink);
+  font-weight: 800;
+}
+
+.los-link-btn {
+  background: transparent;
+  border: none;
+  color: var(--los-sand);
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.los-input-pill {
+  padding: 9px 13px;
+  border-radius: 13px;
+  border: 1px solid var(--los-hairline);
+  background: #0a0b0e;
+  color: var(--los-ink);
+  font-size: 13px;
+  outline: none;
+  min-width: 0;
+}
+
+input[type="date"].los-input-pill { color-scheme: dark; }
+.los-input-pill:focus { border-color: var(--los-amber); }
+.los-input-pill.fit-inp { background: #070b09; border-color: rgba(134, 239, 172, 0.22); }
+.los-input-pill.fit-inp:focus { border-color: var(--los-fit-emerald); }
+
+.los-field-group { display: flex; flex-direction: column; gap: 5px; }
+.los-field-lbl { font-size: 11px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; color: var(--los-fit-mint); }
+.los-field-lbl.amber-lbl { color: var(--los-sand); }
+
+.los-pill-count {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--los-surface-soft);
+  color: var(--los-ink-2);
+}
+
+/* ---- TAREAS & POMODORO & HÁBITOS ---- */
+.los-pomo-banner {
+  background: linear-gradient(120deg, #13110e 0%, #0e0e11 55%, #12100d 100%);
+  border: 1px solid rgba(232, 139, 58, 0.28);
+  border-radius: 24px;
+  padding: 18px 22px;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 20px;
+  align-items: center;
+  box-shadow: var(--los-shadow);
+}
+
+.los-pomo-dial-sm { position: relative; width: 92px; height: 92px; display: grid; place-items: center; flex-shrink: 0; }
+.los-pomo-dial-clock { position: absolute; font-size: 20px; font-weight: 800; }
+.los-pomo-bar-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.los-pomo-bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--los-amber), var(--los-sand)); transition: width 0.5s linear; }
+.los-pomo-dots { display: flex; gap: 6px; }
+.los-pomo-dot { width: 9px; height: 9px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); }
+.los-pomo-dot.filled { background: var(--los-sand); box-shadow: 0 0 10px rgba(243, 195, 118, 0.55); }
+
+.los-box-laboral {
+  background: linear-gradient(180deg, rgba(232, 139, 58, 0.08) 0%, #0d0d10 38%);
+  border: 1px solid rgba(232, 139, 58, 0.3);
+  border-radius: 22px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.los-box-personal {
+  background: linear-gradient(180deg, rgba(243, 195, 118, 0.08) 0%, #0d0d10 38%);
+  border: 1px solid rgba(243, 195, 118, 0.3);
+  border-radius: 22px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.los-box-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--los-hairline);
+}
+
+.los-box-title {
+  font-size: 16px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.los-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid transparent;
+}
+
+.los-task-row.in-focus {
+  border-color: var(--los-amber);
+  background: linear-gradient(100deg, rgba(232, 139, 58, 0.16) 0%, rgba(255, 255, 255, 0.04) 65%);
+}
+
+.los-task-check {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 2px solid var(--los-ink-3);
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  color: transparent;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 0;
+}
+
+.los-task-check.work[data-done="true"] { background: var(--los-amber); border-color: var(--los-amber); color: var(--los-amber-ink); }
+.los-task-check.pers[data-done="true"] { background: var(--los-sand); border-color: var(--los-sand); color: var(--los-amber-ink); }
+.los-task-title { font-size: 13.5px; font-weight: 600; word-break: break-word; }
+.los-task-title.done { text-decoration: line-through; color: var(--los-ink-3); }
+
+.los-date-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--los-surface-soft);
+  color: var(--los-ink-2);
+  white-space: nowrap;
+}
+
+.los-date-pill.today-tag { background: var(--los-amber-soft); color: var(--los-sand); }
+
+.los-prio-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.los-prio-pill.prio-alta { background: rgba(232, 139, 58, 0.24); color: #ffb26b; border: 1px solid rgba(232, 139, 58, 0.55); }
+.los-prio-pill.prio-media { background: rgba(243, 195, 118, 0.14); color: var(--los-sand); border: 1px solid rgba(243, 195, 118, 0.35); }
+.los-prio-pill.prio-baja { background: rgba(255, 255, 255, 0.05); color: var(--los-ink-3); border: 1px solid rgba(255, 255, 255, 0.1); }
+
+.los-btn-focus-task {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(232, 139, 58, 0.45);
+  background: rgba(232, 139, 58, 0.12);
+  color: var(--los-sand);
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.los-btn-focus-task[data-focusing="true"] {
+  background: linear-gradient(135deg, var(--los-amber), var(--los-sand));
+  color: var(--los-amber-ink);
+  border-color: transparent;
+}
+
+.los-icon-act {
+  border: none;
+  background: transparent;
+  color: var(--los-ink-3);
+  cursor: pointer;
+  padding: 4px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.los-icon-act:hover { background: var(--los-surface-hover); color: var(--los-ink); }
+
+.los-chart-box {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--los-hairline);
+  border-radius: 20px;
+  padding: 15px 17px;
+}
+
+.los-habit-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 15px 18px;
+  border-radius: 20px;
+  background: var(--los-surface);
+  border: 1px solid var(--los-hairline);
+}
+
+.los-habit-card.completed-today {
+  border-color: rgba(232, 139, 58, 0.5);
+  background: linear-gradient(105deg, rgba(232, 139, 58, 0.16) 0%, #0e0f12 46%);
+}
+
+.los-habit-tap {
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+  border: 1.5px solid var(--los-hairline);
+  background: var(--los-surface-soft);
+  color: var(--los-ink-2);
+  font-size: 15px;
+  font-weight: 800;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.los-habit-tap[data-on="true"] {
+  background: linear-gradient(135deg, var(--los-amber), var(--los-sand));
+  border-color: transparent;
+  color: var(--los-amber-ink);
+}
+
+.los-day-bubbles { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.los-day-bubble {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--los-hairline);
+  background: var(--los-surface-soft);
+  color: var(--los-ink-3);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+
+.los-day-bubble[data-on="true"] {
+  background: var(--los-amber);
+  border-color: var(--los-amber);
+  color: var(--los-amber-ink);
+}
+
+.los-day-bubble.fit-on {
+  background: var(--los-fit-emerald);
+  border-color: var(--los-fit-emerald);
+  color: var(--los-fit-ink);
+  font-weight: 800;
+}
+
+/* ---- CALENDARIO MENSUAL Y ENTRENOS VIDA FITNESS ---- */
+.los-fit-kpi-box {
+  text-align: right;
+  padding: 10px 16px;
+  border-radius: 16px;
+  background: rgba(5, 14, 10, 0.75);
+  border: 1px solid var(--los-fit-forest-border);
+}
+
+.los-cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 6px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--los-fit-mint);
+  padding-bottom: 4px;
+}
+
+.los-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 7px;
+}
+
+.los-cal-cell {
+  min-height: 82px;
+  padding: 8px 9px;
+  border-radius: 15px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: #090c0b;
+  color: var(--los-ink);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  min-width: 0;
+  transition: transform 0.14s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.los-cal-cell:hover { border-color: rgba(16, 185, 129, 0.45); transform: translateY(-1px); }
+.los-cal-cell.empty { background: transparent; border-color: transparent; cursor: default; pointer-events: none; }
+.los-cal-cell.has-plan { background: linear-gradient(160deg, rgba(8, 59, 43, 0.65) 0%, #0a1410 100%); border-color: var(--los-fit-forest-border); }
+.los-cal-cell.is-done { background: linear-gradient(160deg, rgba(16, 185, 129, 0.28) 0%, rgba(8, 59, 43, 0.65) 100%); border-color: var(--los-fit-emerald); }
+.los-cal-cell.is-selected { box-shadow: 0 0 0 2px var(--los-fit-mint); }
+
+.los-cal-day-top { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 800; width: 100%; }
+.los-cal-today-num {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--los-fit-mint);
+  color: var(--los-fit-ink);
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.los-cal-pill {
+  display: block;
+  width: 100%;
+  padding: 3px 7px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: rgba(5, 14, 10, 0.75);
+  color: var(--los-fit-mint);
+  border: 1px solid rgba(134, 239, 172, 0.22);
+}
+
+.los-cal-cell.is-done .los-cal-pill {
+  background: var(--los-fit-emerald);
+  color: var(--los-fit-ink);
+  border-color: transparent;
+}
+
+.los-cal-dot-mob {
+  display: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--los-fit-emerald);
+}
+
+.los-day-tag {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  width: fit-content;
+  background: var(--los-fit-forest);
+  color: var(--los-fit-mint);
+  border: 1px solid rgba(134, 239, 172, 0.22);
+}
+
+.los-fit-strip {
+  padding: 12px 15px;
+  border-radius: 16px;
+  background: rgba(5, 14, 10, 0.72);
+  border: 1px solid var(--los-fit-forest-border);
+}
+
+.los-rest-pill {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--los-fit-mint);
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--los-fit-forest);
+}
+
+.los-activity-card {
+  padding: 16px 18px;
+  border-radius: 18px;
+  background: #0a110e;
+  border: 1px solid rgba(16, 185, 129, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.los-set-headers {
+  display: grid;
+  grid-template-columns: 70px 1fr 1fr 96px;
+  gap: 10px;
+  padding: 0 12px 6px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--los-fit-mint);
+  border-bottom: 1px solid rgba(16, 185, 129, 0.22);
+}
+
+.los-set-headers.cols-3 { grid-template-columns: 70px 1fr 96px; }
+
+.los-set-row {
+  display: grid;
+  grid-template-columns: 70px 1fr 1fr 96px;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 12px;
+  border-radius: 14px;
+  background: rgba(8, 59, 43, 0.25);
+  border: 1px solid rgba(16, 185, 129, 0.14);
+}
+
+.los-set-row.cols-3 { grid-template-columns: 70px 1fr 96px; }
+.los-set-row.done-set { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.45); }
+
+.los-cardio-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 14px;
+  border-radius: 15px;
+  background: rgba(8, 59, 43, 0.28);
+  border: 1px solid rgba(134, 239, 172, 0.16);
+}
+
+.los-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #060908;
+  border: 1px solid rgba(134, 239, 172, 0.22);
+  border-radius: 999px;
+  padding: 3px 6px;
+  width: fit-content;
+}
+
+.los-step-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: none;
+  background: var(--los-fit-forest);
+  color: var(--los-fit-mint);
+  font-weight: 800;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+
+.los-step-val { min-width: 48px; text-align: center; font-size: 13px; font-weight: 800; }
+
+.los-set-check-btn {
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--los-fit-forest-border);
+  background: #070b09;
+  color: var(--los-fit-mint);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  width: 100%;
+}
+
+.los-set-check-btn[data-done="true"] {
+  background: var(--los-fit-emerald);
+  border-color: var(--los-fit-emerald);
+  color: var(--los-fit-ink);
+  font-weight: 800;
+}
+
+.los-ex-summary {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(8, 59, 43, 0.22);
+  border: 1px solid rgba(134, 239, 172, 0.13);
+}
+
+.los-ex-meta-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.los-ex-meta-box {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(8, 59, 43, 0.36);
+  border: 1px solid rgba(134, 239, 172, 0.14);
+}
+.los-ex-meta-sub { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: var(--los-fit-mint); }
+.los-ex-meta-val { font-size: 13.5px; font-weight: 800; color: var(--los-ink); margin-top: 2px; }
+
+.los-fit-repeat-box,
+.los-fit-builder-box {
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(5, 14, 10, 0.68);
+  border: 1px solid var(--los-fit-forest-border);
+}
+
+.los-rec-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-radius: 15px;
+  background: rgba(8, 59, 43, 0.25);
+  border: 1px solid rgba(134, 239, 172, 0.14);
+}
+
+.los-ideas-details {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--los-hairline);
+}
+
+.los-mob-only-lbl {
+  display: none;
+  font-size: 10px;
+  text-transform: uppercase;
+  color: var(--los-fit-mint);
+  font-weight: 800;
+  margin-bottom: 3px;
+}
+
+/* ---- OVERRIDES LIMPIOS PARA MODO CLARO ---- */
+[data-theme="light"] .los-hero,
+[data-theme="light"] .los-hero.pulso-hero {
+  background: linear-gradient(135deg, #ffffff 0%, #f5f5f7 100%);
+  border-color: #dcdce2;
+}
+[data-theme="light"] .los-hero.fit-hero {
+  background: linear-gradient(135deg, #ecfdf5 0%, #f4fbf8 100%);
+  border-color: #6ee7b7;
+}
+[data-theme="light"] .los-panel-fit,
+[data-theme="light"] .los-panel-fit-soft {
+  background: #ffffff;
+  border-color: #a7f3d0;
+}
+[data-theme="light"] .los-pillar-card.p-fin {
+  background: linear-gradient(170deg, #f4f4f6 0%, #ffffff 50%);
+  border-color: #d4d4dc;
+}
+[data-theme="light"] .los-pillar-card.p-tasks {
+  background: linear-gradient(170deg, #fff7ed 0%, #ffffff 50%);
+  border-color: #fdba74;
+}
+[data-theme="light"] .los-pillar-card.p-fit {
+  background: linear-gradient(170deg, #ecfdf5 0%, #ffffff 52%);
+  border-color: #6ee7b7;
+}
+[data-theme="light"] .los-card45 {
+  background: #ffffff;
+  border-color: #d4d4dc;
+}
+[data-theme="light"] .los-cc-rank-row {
+  background: #f6f6f8;
+  border-color: #e4e4ea;
+}
+[data-theme="light"] .los-cc-rank-row.winner {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+[data-theme="light"] .los-pomo-banner,
+[data-theme="light"] .los-box-laboral,
+[data-theme="light"] .los-box-personal {
+  background: #ffffff;
+  border-color: #fed7aa;
+}
+[data-theme="light"] .los-task-row {
+  background: #f7f7f9;
+  border-color: #e8e8ee;
+}
+[data-theme="light"] .los-habit-card.completed-today {
+  background: #fff7ed;
+  border-color: #fb923c;
+}
+[data-theme="light"] .los-mode-switch {
+  background: #ebebf0;
+}
+[data-theme="light"] .los-input-pill,
+[data-theme="light"] .los-input-pill.fit-inp {
+  background: #ffffff;
+  color: #111113;
+  border-color: #d4d4dc;
+}
+[data-theme="light"] input[type="date"].los-input-pill { color-scheme: light; }
+[data-theme="light"] .los-cal-cell { background: #f8faf9; border-color: #e2e8e5; }
+[data-theme="light"] .los-cal-cell.has-plan { background: #e6f7ef; border-color: #34d399; }
+[data-theme="light"] .los-cal-cell.is-done { background: #c6f0dc; border-color: #059669; }
+[data-theme="light"] .los-cal-pill { background: #ffffff; color: #065f46; border-color: #6ee7b7; }
+[data-theme="light"] .los-activity-card,
+[data-theme="light"] .los-fit-strip,
+[data-theme="light"] .los-fit-repeat-box,
+[data-theme="light"] .los-fit-builder-box,
+[data-theme="light"] .los-fit-kpi-box {
+  background: #f4fbf7;
+  border-color: #a7f3d0;
+}
+[data-theme="light"] .los-set-row,
+[data-theme="light"] .los-cardio-grid,
+[data-theme="light"] .los-ex-summary,
+[data-theme="light"] .los-rec-item {
+  background: #ffffff;
+  border-color: #d1fae5;
+}
+[data-theme="light"] .los-stepper { background: #f0fdf4; border-color: #a7f3d0; }
+[data-theme="light"] .los-set-check-btn { background: #ffffff; color: #065f46; }
+[data-theme="light"] .los-prio-pill.prio-alta { color: #9a3412; }
+[data-theme="light"] .los-sim-pill[data-active="true"] { background: #111113 !important; color: #ffffff !important; }
+[data-theme="light"] .los-bar-fill-plat { background: linear-gradient(90deg, #52525b, #111113); }
+
+/* ---- RESPONSIVO MÓVIL (0px OVERFLOW EN 360px) ---- */
+@media (max-width: 980px) {
+  .los-mob-only-lbl { display: block; }
+  .los-panel,
+  .los-hero,
+  .los-panel-fit,
+  .los-panel-fit-soft,
+  .los-box-laboral,
+  .los-box-personal,
+  .los-card45 {
+    padding: 16px;
+    border-radius: 20px;
+  }
+  .los-grid-2,
+  .los-grid-3,
+  .los-grid-asym,
+  .los-card45 {
+    grid-template-columns: 1fr;
+  }
+  .los-pomo-banner {
+    grid-template-columns: 1fr;
+    text-align: center;
+    justify-items: center;
+  }
+  .los-set-headers { display: none; }
+  .los-set-row,
+  .los-set-row.cols-3 {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .los-cardio-grid { grid-template-columns: 1fr; }
+  .los-task-row { flex-wrap: wrap; }
+  .los-cal-grid { gap: 4px; }
+  .los-cal-cell {
+    min-height: 54px;
+    padding: 6px 4px;
+    border-radius: 12px;
+    align-items: center;
+  }
+  .los-cal-pill { display: none; }
+  .los-cal-dot-mob { display: block; }
+}
+
 
 
 

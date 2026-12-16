@@ -1,5 +1,5 @@
-/* NÓMADE v2.3.0 — Service Worker Offline-First (Web + iOS PWA + Android Web) */
-const CACHE_NAME = "nomade-pwa-v2.3.0";
+/* NÓMADE v3.0.0 — Service Worker Offline-First (Web + iOS PWA + Android Web) */
+const CACHE_NAME = "nomade-pwa-v3.0.0";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -11,6 +11,7 @@ const APP_SHELL = [
   "./data.js",
   "./charts.js",
   "./cloud-sync.js",
+  "./life-os.js",
   "./app.js",
   "./auth.js",
   "./icons/icon-192.png",

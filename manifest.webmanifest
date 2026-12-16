@@ -1,15 +1,15 @@
 {
-  "name": "Nómade — Finanzas Personales",
+  "name": "Nómade — Control Personal 360°",
   "short_name": "Nómade",
-  "description": "Control personal de gastos, presupuestos, tarjetas, deudas, ahorros e ingresos con sincronización en la nube y uso offline.",
+  "description": "Control personal 360°: Finanzas, Tareas con Pomodoro, Hábitos y Calendario de Vida Fitness con sincronización en la nube y uso offline.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#09090B",
-  "theme_color": "#09090B",
+  "background_color": "#050506",
+  "theme_color": "#050506",
   "lang": "es-CO",
-  "categories": ["finance", "productivity"],
+  "categories": ["finance", "productivity", "health", "fitness"],
   "icons": [
     {
       "src": "icons/icon-192.png",

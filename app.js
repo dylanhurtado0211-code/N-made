@@ -4,6 +4,14 @@
   const C = window.MisGastosCharts;
   const { ICONS } = C;
 
+  const LIFE_OS_ROUTES = [
+    { id: "pulso360", label: "Pulso 360°", eyebrow: "Dashboard General", pillar: "pulso" },
+    { id: "tasks", label: "Tareas", eyebrow: "Enfoque Diario y Agenda", pillar: "tasks" },
+    { id: "habits", label: "Hábitos", eyebrow: "Constancia Diaria", pillar: "tasks" },
+    { id: "fit-calendar", label: "Calendario de Entrenos", eyebrow: "Vida Fitness", pillar: "fitness" },
+    { id: "fit-workouts", label: "Mis Entrenos y Grupos", eyebrow: "Vida Fitness", pillar: "fitness" }
+  ];
+
   const NAV_ITEMS = [
     { id: "dashboard", label: "Dashboard", eyebrow: "Panel Principal", icon: ICONS.dashboard },
     { id: "expenses", label: "Gastos", eyebrow: "Movimientos", icon: ICONS.expenses },
@@ -23,7 +31,8 @@
       ? [...db.expenses].sort((a, b) => b.date.localeCompare(a.date))[0].date.slice(0, 7)
       : D.getCurrentMonthISO());
   let state = {
-    route: "dashboard",
+    route: "pulso360",
+    openPillars: { tasks: true, fitness: true, finance: true },
     month: initialMonth,
     year: Number(initialMonth.slice(0, 4)),
     drawerOpen: false,
@@ -306,8 +315,8 @@
       renderShellState();
       return true;
     }
-    if (state.route !== "dashboard") {
-      navigate("dashboard");
+    if (state.route !== "pulso360") {
+      navigate("pulso360");
       return true;
     }
     return false;
@@ -333,8 +342,18 @@
     }
   };
 
+  function getRoutePillar(routeId) {
+    const loRoute = LIFE_OS_ROUTES.find((r) => r.id === routeId);
+    if (loRoute) return loRoute.pillar;
+    return "finance";
+  }
+
   function navigate(routeId) {
     state.route = routeId;
+    const p = getRoutePillar(routeId);
+    if (p && p !== "pulso" && state.openPillars) {
+      state.openPillars[p] = true;
+    }
     state.drawerOpen = false;
     D.NativeBridge.haptic("light");
     renderAll();
@@ -2945,13 +2964,16 @@
             hits.push({ kind: "Recurrente", title: r.name, sub: `Día ${r.dayOfMonth} · ${r.kind === "income" ? "Ingreso" : "Gasto"}`, amount: fmt(r.amount), route: "dashboard", month: "" });
           }
         });
+        if (window.NomadeLifeOS && typeof window.NomadeLifeOS.getGlobalSearchHits === "function") {
+          hits.push(...window.NomadeLifeOS.getGlobalSearchHits(db, q));
+        }
       }
       bodyHTML = `
         <div class="field">
-          <input type="search" class="input" id="global-search-input" value="${esc(state.globalSearchQuery)}" placeholder="Busca gastos, ingresos, tarjetas, deudas, ahorros..." autofocus/>
+          <input type="search" class="input" id="global-search-input" value="${esc(state.globalSearchQuery)}" placeholder="Busca gastos, tareas, hábitos, entrenos, tarjetas, deudas..." autofocus/>
         </div>
         <div class="global-search-results">
-          ${!q ? `<div class="empty-state" style="padding:18px 8px;"><p>Escribe una palabra (ej. mercado, Nu, salario, arriendo) para saltar directo al registro.</p></div>`
+          ${!q ? `<div class="empty-state" style="padding:18px 8px;"><p>Escribe una palabra (ej. mercado, Nu, pierna, informe, arriendo) para saltar directo al registro.</p></div>`
             : hits.length === 0 ? `<div class="empty-state" style="padding:18px 8px;"><p>Sin resultados para "${esc(state.globalSearchQuery)}".</p></div>`
             : `<div class="list-divide">${hits.slice(0, 20).map((h) => `
               <button type="button" class="item-row" style="width:100%;background:transparent;border:none;text-align:left;cursor:pointer;color:var(--text);" data-action="jump-search-hit" data-route="${esc(h.route)}" data-month="${esc(h.month)}">
@@ -3398,17 +3420,90 @@
 
   // ==================== RENDERIZADO GLOBAL Y EVENTOS ====================
   function renderShellState() {
-    const activeItem = NAV_ITEMS.find((n) => n.id === state.route) || NAV_ITEMS[0];
+    const loRoute = LIFE_OS_ROUTES.find((r) => r.id === state.route);
+    const finRoute = NAV_ITEMS.find((n) => n.id === state.route);
+    const activeLabel = loRoute ? loRoute.label : (finRoute ? finRoute.label : "Pulso 360°");
 
     const sectionEl = document.getElementById("topbar-section-label");
-    if (sectionEl) sectionEl.textContent = activeItem.label;
+    if (sectionEl) sectionEl.textContent = activeLabel;
 
-    const navHTML = NAV_ITEMS.map((item) => `
+    const pillarTheme = loRoute ? loRoute.pillar : "finance";
+    document.body.setAttribute("data-pillar-theme", pillarTheme);
+
+    const counts = (window.NomadeLifeOS && typeof window.NomadeLifeOS.getSidebarCounts === "function")
+      ? window.NomadeLifeOS.getSidebarCounts(db, state.month)
+      : { pulsoScore: 0, taskPct: "0%", habitsRatio: "0/0", calRatio: "0/0", tplCount: "0" };
+
+    const openTasks = state.openPillars?.tasks !== false;
+    const openFitness = state.openPillars?.fitness !== false;
+    const openFinance = state.openPillars?.finance !== false;
+
+    const finItemsHTML = NAV_ITEMS.map((item) => `
       <button type="button" class="nav-item ${state.route === item.id ? "active" : ""}" data-nav="${item.id}" title="${esc(item.label)}">
         ${item.icon}
         <span class="nav-label">${esc(item.label)}</span>
       </button>
     `).join("");
+
+    const navHTML = `
+      <button type="button" class="nav-pill-top ${state.route === "pulso360" ? "active" : ""}" data-nav="pulso360" title="Pulso 360°">
+        <span>◎ Pulso 360°</span>
+        <span class="nav-pill-count tabular">${counts.pulsoScore}</span>
+      </button>
+
+      <div class="nav-pillar">
+        <button type="button" class="nav-pillar-head" data-pillar-toggle="tasks" aria-expanded="${openTasks}">
+          <span class="nav-pillar-head-left">
+            <span class="nav-pillar-dot" style="background:#e88b3a"></span>
+            <span>Tareas y Hábitos</span>
+          </span>
+          <span class="nav-pillar-chev">▸</span>
+        </button>
+        <div class="nav-pillar-items ${openTasks ? "" : "is-collapsed"}">
+          <button type="button" class="nav-sub-item amber-nav ${state.route === "tasks" ? "active" : ""}" data-nav="tasks" title="Tareas">
+            <span>Tareas</span>
+            <span class="nav-pill-count tabular">${esc(counts.taskPct)}</span>
+          </button>
+          <button type="button" class="nav-sub-item amber-nav ${state.route === "habits" ? "active" : ""}" data-nav="habits" title="Hábitos">
+            <span>Hábitos</span>
+            <span class="nav-pill-count tabular">${esc(counts.habitsRatio)}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="nav-pillar fit-pillar">
+        <button type="button" class="nav-pillar-head" data-pillar-toggle="fitness" aria-expanded="${openFitness}">
+          <span class="nav-pillar-head-left">
+            <span class="nav-pillar-dot" style="background:#10b981"></span>
+            <span style="color:#86efac">Vida Fitness</span>
+          </span>
+          <span class="nav-pillar-chev">▸</span>
+        </button>
+        <div class="nav-pillar-items ${openFitness ? "" : "is-collapsed"}">
+          <button type="button" class="nav-sub-item fit-nav ${state.route === "fit-calendar" ? "active" : ""}" data-nav="fit-calendar" title="Calendario de Entrenos">
+            <span>Calendario de Entrenos</span>
+            <span class="nav-pill-count tabular">${esc(counts.calRatio)}</span>
+          </button>
+          <button type="button" class="nav-sub-item fit-nav ${state.route === "fit-workouts" ? "active" : ""}" data-nav="fit-workouts" title="Mis Entrenos y Grupos">
+            <span>Mis Entrenos y Grupos</span>
+            <span class="nav-pill-count tabular">${esc(counts.tplCount)}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="nav-pillar">
+        <button type="button" class="nav-pillar-head" data-pillar-toggle="finance" aria-expanded="${openFinance}">
+          <span class="nav-pillar-head-left">
+            <span class="nav-pillar-dot" style="background:#e4e4e7"></span>
+            <span>Finanzas</span>
+          </span>
+          <span class="nav-pillar-chev">▸</span>
+        </button>
+        <div class="nav-pillar-items ${openFinance ? "" : "is-collapsed"}">
+          ${finItemsHTML}
+        </div>
+      </div>
+    `;
 
     const leftNav = document.getElementById("left-nav-list");
     if (leftNav) leftNav.innerHTML = navHTML;
@@ -3423,7 +3518,50 @@
   function renderMainView() {
     const main = document.getElementById("main-view");
     if (!main) return;
+    const LO = window.NomadeLifeOS;
+    const losCtx = {
+      db,
+      month: state.month,
+      fmt,
+      persist,
+      renderAll,
+      navigate,
+      showToast,
+      showUndoToast,
+      getBudgetStats: (ym) => {
+        const budgets = getEnrichedBudgets(ym);
+        const totalBudgeted = budgets.reduce((s, b) => s + b.amount, 0);
+        const totalSpent = getDeduplicatedBudgetSpent(ym, budgets);
+        return {
+          totalBudgeted,
+          totalSpent,
+          pct: totalBudgeted > 0 ? Math.min(100, (totalSpent / totalBudgeted) * 100) : 0
+        };
+      }
+    };
+
+    let isLifeOSRoute = false;
     switch (state.route) {
+      case "pulso360":
+        main.innerHTML = LO ? LO.renderPulso360View(losCtx) : renderDashboardView();
+        isLifeOSRoute = Boolean(LO);
+        break;
+      case "tasks":
+        main.innerHTML = LO ? LO.renderTasksView(losCtx) : renderDashboardView();
+        isLifeOSRoute = Boolean(LO);
+        break;
+      case "habits":
+        main.innerHTML = LO ? LO.renderHabitsView(losCtx) : renderDashboardView();
+        isLifeOSRoute = Boolean(LO);
+        break;
+      case "fit-calendar":
+        main.innerHTML = LO ? LO.renderFitCalendarView(losCtx) : renderDashboardView();
+        isLifeOSRoute = Boolean(LO);
+        break;
+      case "fit-workouts":
+        main.innerHTML = LO ? LO.renderFitWorkoutsView(losCtx) : renderDashboardView();
+        isLifeOSRoute = Boolean(LO);
+        break;
       case "dashboard": main.innerHTML = renderDashboardView(); break;
       case "expenses": main.innerHTML = renderExpensesView(); break;
       case "budgets": main.innerHTML = renderBudgetsView(); break;
@@ -3434,7 +3572,14 @@
       case "savings": main.innerHTML = renderSavingsView(); break;
       case "income": main.innerHTML = renderIncomeView(); break;
       case "tracking": main.innerHTML = renderTrackingView(); break;
-      default: main.innerHTML = renderDashboardView();
+      default:
+        main.innerHTML = LO ? LO.renderPulso360View(losCtx) : renderDashboardView();
+        isLifeOSRoute = Boolean(LO);
+    }
+
+    if (isLifeOSRoute && LO && typeof LO.bindViewEvents === "function") {
+      LO.bindViewEvents(main, losCtx);
+      return;
     }
 
     if (typeof C.bindInteractiveCharts === "function") {
@@ -3667,6 +3812,16 @@
 
   // Delegación central de clics
   document.addEventListener("click", (ev) => {
+    const pillarEl = ev.target.closest("[data-pillar-toggle]");
+    if (pillarEl) {
+      const pKey = pillarEl.getAttribute("data-pillar-toggle");
+      if (pKey && state.openPillars) {
+        state.openPillars[pKey] = state.openPillars[pKey] === false;
+        renderShellState();
+      }
+      return;
+    }
+
     const navEl = ev.target.closest("[data-nav]");
     if (navEl) {
       navigate(navEl.getAttribute("data-nav"));
@@ -4260,6 +4415,7 @@
           onConfirm: () => {
             db = {
               ...D.buildSeedDatabase(),
+              lifeOS: db.lifeOS || D.defaultLifeOS(),
               expenses: [],
               budgets: [],
               creditCards: [],
@@ -4391,6 +4547,9 @@
     const o = opts || {};
     const isModern = Array.isArray(nextDb.categories) && Array.isArray(nextDb.expenses) && nextDb.settings;
     db = isModern ? nextDb : (D.normalizeReplitDump ? (D.normalizeReplitDump(nextDb) || nextDb) : nextDb);
+    if (typeof D.normalizeLifeOS === "function") {
+      db.lifeOS = D.normalizeLifeOS(db.lifeOS);
+    }
     if (nextDb._cloudUpdatedAt) db._cloudUpdatedAt = nextDb._cloudUpdatedAt;
     D.saveDB(db, {
       skipCloud: !o.pushAfterImport,
