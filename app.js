@@ -4546,11 +4546,28 @@
     if (!nextDb || typeof nextDb !== "object") return;
     const o = opts || {};
     const isModern = Array.isArray(nextDb.categories) && Array.isArray(nextDb.expenses) && nextDb.settings;
-    db = isModern ? nextDb : (D.normalizeReplitDump ? (D.normalizeReplitDump(nextDb) || nextDb) : nextDb);
-    if (typeof D.normalizeLifeOS === "function") {
-      db.lifeOS = D.normalizeLifeOS(db.lifeOS);
+    const resolvedDb = isModern ? nextDb : (D.normalizeReplitDump ? (D.normalizeReplitDump(nextDb) || nextDb) : nextDb);
+    const normalizedLifeOS = typeof D.normalizeLifeOS === "function" ? D.normalizeLifeOS(resolvedDb.lifeOS) : resolvedDb.lifeOS;
+    if (nextDb._cloudUpdatedAt) resolvedDb._cloudUpdatedAt = nextDb._cloudUpdatedAt;
+    if (db && typeof db === "object" && db !== resolvedDb) {
+      const prevLifeOS = db.lifeOS && typeof db.lifeOS === "object" ? db.lifeOS : null;
+      Object.keys(db).forEach((k) => {
+        if (!(k in resolvedDb)) delete db[k];
+      });
+      Object.assign(db, resolvedDb);
+      if (prevLifeOS && normalizedLifeOS && typeof normalizedLifeOS === "object") {
+        Object.keys(prevLifeOS).forEach((k) => {
+          if (!(k in normalizedLifeOS)) delete prevLifeOS[k];
+        });
+        Object.assign(prevLifeOS, normalizedLifeOS);
+        db.lifeOS = prevLifeOS;
+      } else if (normalizedLifeOS) {
+        db.lifeOS = normalizedLifeOS;
+      }
+    } else {
+      db = resolvedDb;
+      if (normalizedLifeOS) db.lifeOS = normalizedLifeOS;
     }
-    if (nextDb._cloudUpdatedAt) db._cloudUpdatedAt = nextDb._cloudUpdatedAt;
     D.saveDB(db, {
       skipCloud: !o.pushAfterImport,
       markAllDirty: Boolean(o.markAllDirty || o.pushAfterImport)
@@ -4563,7 +4580,41 @@
       }
     }
     applyTheme();
-    renderAll();
+    const mainEl = document.getElementById("main-view");
+    const activeEl = document.activeElement;
+    const isEditingFormInMain = Boolean(
+      o.fromCloud &&
+      mainEl && (
+        (activeEl && mainEl.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName)) ||
+        Array.from(mainEl.querySelectorAll("form input[type='text'], form textarea"))
+          .some((el) => String(el.value || "").trim().length > 0)
+      )
+    );
+    if (isEditingFormInMain) {
+      renderShellState();
+      renderModal();
+      if (!mainEl.__pendingCloudRefresh) {
+        mainEl.__pendingCloudRefresh = true;
+        mainEl.addEventListener("focusout", () => {
+          setTimeout(() => {
+            if (!mainEl.__pendingCloudRefresh) return;
+            const nowAct = document.activeElement;
+            const stillEditing = Boolean(
+              (nowAct && mainEl.contains(nowAct) && /^(INPUT|TEXTAREA|SELECT)$/.test(nowAct.tagName)) ||
+              Array.from(mainEl.querySelectorAll("form input[type='text'], form textarea"))
+                .some((el) => String(el.value || "").trim().length > 0)
+            );
+            if (!stillEditing) {
+              mainEl.__pendingCloudRefresh = false;
+              renderAll();
+            }
+          }, 220);
+        }, { once: true });
+      }
+    } else {
+      if (mainEl) mainEl.__pendingCloudRefresh = false;
+      renderAll();
+    }
     if (o.fromCloud && o.pulledChanges > 0 && !o.initialLogin) {
       const n = Number(o.pulledChanges);
       showToast(`Nube sincronizada · ${n} ${n === 1 ? "cambio actualizado" : "cambios actualizados"}`);

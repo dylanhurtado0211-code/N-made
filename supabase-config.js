@@ -1,11 +1,11 @@
 /* ============================================================================
- * NÓMADE v3.0.0 — Configuración Comercial Centralizada (Web, iOS PWA y Android)
+ * NÓMADE v3.1.0 — Configuración Comercial Centralizada (Web, iOS PWA y Android)
  * ============================================================================
  * Paso B: completa únicamente `url` y `anonKey` (clave pública) de tu proyecto Supabase.
  * NUNCA escribas aquí la clave privada `service_role`.
  */
 window.NOMADE_CONFIG = {
-  appVersion: "3.0.0",
+  appVersion: "3.1.0",
   privacyVersion: "2026-12-05",
   termsVersion: "2026-12-05",
   androidOAuthRedirect: "com.misgastos.finanzas://auth-callback",

@@ -214,11 +214,12 @@
             const area = String(t.area || "laboral").toLowerCase() === "personal" ? "personal" : "laboral";
             const pr = String(t.priority || "media").toLowerCase();
             const priority = pr === "alta" || pr === "baja" ? pr : "media";
-            const dStr = String(t.date || getTodayISO()).slice(0, 10);
-            const date = /^\d{4}-\d{2}-\d{2}$/.test(dStr) ? dStr : getTodayISO();
+            const rawDate = String(t.date ?? "").trim().slice(0, 10);
+            const date = rawDate === "" ? "" : (/^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : "");
             return {
               id: Number(t.id ?? i + 1),
               title: String(t.title).trim(),
+              notes: String(t.notes ?? "").trim(),
               area,
               date,
               priority,

@@ -125,6 +125,321 @@
     }
   }
 
+  function daysDiffISO(isoA, isoB) {
+    if (!isoA || !isoB) return 0;
+    const a = new Date(isoA + "T00:00:00");
+    const b = new Date(isoB + "T00:00:00");
+    return Math.round((a - b) / 86400000);
+  }
+
+  function getTaskDateBadge(t, todayIso) {
+    if (!t.date) return { text: "Sin fecha", cls: "" };
+    if (t.date === todayIso) return { text: "Hoy", cls: "today-tag" };
+    const diff = daysDiffISO(t.date, todayIso);
+    if (diff < 0 && !t.done) {
+      return { text: `Atrasada · ${Math.abs(diff)}d`, cls: "overdue-tag" };
+    }
+    const [y, m, d] = t.date.split("-").map(Number);
+    const curY = Number(todayIso.slice(0, 4));
+    const yr = y && y !== curY ? ` ${y}` : "";
+    return { text: `${d} ${MONTHS_ES[(m || 1) - 1] || ""}${yr}`, cls: diff > 0 ? "future-tag" : "" };
+  }
+
+  // ---- IMPORTADOR NATIVO OFFLINE DE EXCEL (.xlsx) Y CSV SIN LIBRERÍAS EXTERNAS ----
+  async function unzipXlsxEntries(arrayBuffer) {
+    const bytes = new Uint8Array(arrayBuffer);
+    const view = new DataView(arrayBuffer);
+    // Buscar firma EOCD (0x06054b50) desde el final
+    let eocdOffset = -1;
+    const minOff = Math.max(0, bytes.length - 65558);
+    for (let i = bytes.length - 22; i >= minOff; i--) {
+      if (view.getUint32(i, true) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    if (eocdOffset < 0) throw new Error("Archivo .xlsx no válido");
+    const cdCount = view.getUint16(eocdOffset + 10, true);
+    let cdOffset = view.getUint32(eocdOffset + 16, true);
+    const dec = new TextDecoder("utf-8");
+    const files = {};
+
+    for (let idx = 0; idx < cdCount; idx++) {
+      if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
+      const method = view.getUint16(cdOffset + 10, true);
+      const compSize = view.getUint32(cdOffset + 20, true);
+      const nameLen = view.getUint16(cdOffset + 28, true);
+      const extraLen = view.getUint16(cdOffset + 30, true);
+      const commentLen = view.getUint16(cdOffset + 32, true);
+      const localOffset = view.getUint32(cdOffset + 42, true);
+      const name = dec.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+      cdOffset += 46 + nameLen + extraLen + commentLen;
+
+      if (!name.endsWith(".xml") && !name.endsWith(".rels")) continue;
+      if (view.getUint32(localOffset, true) !== 0x04034b50) continue;
+      const lNameLen = view.getUint16(localOffset + 26, true);
+      const lExtraLen = view.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+      const compressed = bytes.subarray(dataStart, dataStart + compSize);
+
+      if (method === 0) {
+        files[name] = dec.decode(compressed);
+      } else if (method === 8) {
+        if (typeof DecompressionStream === "undefined") {
+          throw new Error("Este navegador no soporta descompresión nativa de .xlsx; guarda como .csv");
+        }
+        const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+        const rawBuf = await new Response(stream).arrayBuffer();
+        files[name] = dec.decode(rawBuf);
+      }
+    }
+    return files;
+  }
+
+  function excelSerialToISO(num) {
+    if (!Number.isFinite(num) || num < 25000 || num > 80000) return "";
+    const ms = Date.UTC(1899, 11, 30) + Math.round(num) * 86400000;
+    const dt = new Date(ms);
+    return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+  }
+
+  function parseAnyDateValue(raw) {
+    if (raw === null || raw === undefined || raw === "") return "";
+    if (typeof raw === "number") return excelSerialToISO(raw);
+    const s = String(raw).trim();
+    if (!s) return "";
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+    const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+    if (dmy) return `${dmy[3]}-${pad2(Number(dmy[2]))}-${pad2(Number(dmy[1]))}`;
+    if (/^\d{5}(\.\d+)?$/.test(s)) return excelSerialToISO(Number(s));
+    return "";
+  }
+
+  function normalizePrioValue(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s.startsWith("alt") || s === "high" || s === "1") return "alta";
+    if (s.startsWith("baj") || s === "low" || s === "3") return "baja";
+    return "media";
+  }
+
+  function splitTitleAndNotes(rawText) {
+    const lines = String(rawText || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return { title: "", notes: "" };
+    let title = lines[0];
+    let notes = "";
+    if (lines.length > 1) {
+      title = title.replace(/:\s*$/, "").trim();
+      notes = lines.slice(1).map((l) => l.replace(/^-\s*/, "• ")).join("\n");
+    }
+    return { title, notes };
+  }
+
+  async function parseTasksFromXlsx(arrayBuffer) {
+    const xmlMap = await unzipXlsxEntries(arrayBuffer);
+    const parser = new DOMParser();
+
+    // 1. Shared Strings
+    const sst = [];
+    if (xmlMap["xl/sharedStrings.xml"]) {
+      const sDoc = parser.parseFromString(xmlMap["xl/sharedStrings.xml"], "text/xml");
+      const sis = sDoc.getElementsByTagName("si");
+      for (let i = 0; i < sis.length; i++) {
+        const ts = sis[i].getElementsByTagName("t");
+        let joined = "";
+        for (let j = 0; j < ts.length; j++) joined += ts[j].textContent || "";
+        sst.push(joined);
+      }
+    }
+
+    // 2. Date style indices
+    const dateStyles = new Set();
+    if (xmlMap["xl/styles.xml"]) {
+      const stDoc = parser.parseFromString(xmlMap["xl/styles.xml"], "text/xml");
+      const customFmts = {};
+      const nfs = stDoc.getElementsByTagName("numFmt");
+      for (let i = 0; i < nfs.length; i++) {
+        const id = Number(nfs[i].getAttribute("numFmtId") || 0);
+        customFmts[id] = String(nfs[i].getAttribute("formatCode") || "").toLowerCase();
+      }
+      const cellXfs = stDoc.getElementsByTagName("cellXfs")[0];
+      if (cellXfs) {
+        const xfs = cellXfs.getElementsByTagName("xf");
+        for (let i = 0; i < xfs.length; i++) {
+          const nfid = Number(xfs[i].getAttribute("numFmtId") || 0);
+          const fmt = customFmts[nfid] || "";
+          if ((nfid >= 14 && nfid <= 22) || (nfid >= 45 && nfid <= 47) || /yy|dd|mm/.test(fmt)) {
+            dateStyles.add(i);
+          }
+        }
+      }
+    }
+
+    // 3. Sheets list
+    const relMap = {};
+    if (xmlMap["xl/_rels/workbook.xml.rels"]) {
+      const rDoc = parser.parseFromString(xmlMap["xl/_rels/workbook.xml.rels"], "text/xml");
+      const rels = rDoc.getElementsByTagName("Relationship");
+      for (let i = 0; i < rels.length; i++) {
+        relMap[rels[i].getAttribute("Id")] = rels[i].getAttribute("Target");
+      }
+    }
+    const sheets = [];
+    if (xmlMap["xl/workbook.xml"]) {
+      const wbDoc = parser.parseFromString(xmlMap["xl/workbook.xml"], "text/xml");
+      const shEls = wbDoc.getElementsByTagName("sheet");
+      for (let i = 0; i < shEls.length; i++) {
+        const sName = shEls[i].getAttribute("name") || `Sheet${i + 1}`;
+        const rid = shEls[i].getAttribute("r:id") || shEls[i].getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
+        const target = "xl/" + String(relMap[rid] || "").replace(/^\/+/, "");
+        if (xmlMap[target]) sheets.push({ name: sName, xml: xmlMap[target] });
+      }
+    }
+    if (!sheets.length) return [];
+
+    // Priorizar PROGRAMADOR si existe (evita leer fórmulas vacías de ORGANIZADOR)
+    const progSheet = sheets.find((s) => s.name.toUpperCase().includes("PROGRAMADOR"));
+    const targetSheets = progSheet ? [progSheet] : sheets;
+
+    const extracted = [];
+    for (const sh of targetSheets) {
+      const doc = parser.parseFromString(sh.xml, "text/xml");
+      const rows = doc.getElementsByTagName("row");
+      let currentArea = "laboral";
+      let colMap = { check: "B", title: "C", prio: "E", date: "F", status: "G", area: "" };
+
+      for (let r = 0; r < rows.length; r++) {
+        const cEls = rows[r].getElementsByTagName("c");
+        const cells = {};
+        for (let j = 0; j < cEls.length; j++) {
+          const c = cEls[j];
+          const ref = c.getAttribute("r") || "";
+          const col = ref.replace(/\d+/g, "");
+          const t = c.getAttribute("t") || "";
+          const sIdx = Number(c.getAttribute("s") || -1);
+          const vEl = c.getElementsByTagName("v")[0];
+          const isEl = c.getElementsByTagName("is")[0];
+          let val = "";
+          if (t === "s" && vEl) {
+            val = sst[Number(vEl.textContent)] ?? "";
+          } else if (t === "inlineStr" && isEl) {
+            const ts = isEl.getElementsByTagName("t");
+            let joined = "";
+            for (let k = 0; k < ts.length; k++) joined += ts[k].textContent || "";
+            val = joined;
+          } else if (t === "b" && vEl) {
+            val = vEl.textContent === "1";
+          } else if (vEl && vEl.textContent !== "") {
+            const num = Number(vEl.textContent);
+            if (!Number.isNaN(num)) {
+              val = dateStyles.has(sIdx) && num > 25000 ? excelSerialToISO(num) : num;
+            } else {
+              val = vEl.textContent;
+            }
+          }
+          if (val !== "" && val !== null && val !== undefined) cells[col] = val;
+        }
+
+        const allVals = Object.values(cells).map((v) => String(v).trim());
+        const rowJoin = allVals.join(" ").toUpperCase();
+        if (!allVals.length) continue;
+
+        // Detectar cambio de sección PERSONALES / LABORALES
+        if (allVals.length <= 2 && rowJoin.includes("TAREAS") && rowJoin.includes("PERSONAL") && !rowJoin.includes("LABORAL")) {
+          currentArea = "personal";
+          continue;
+        }
+        if (allVals.length <= 2 && rowJoin.includes("TAREAS") && rowJoin.includes("LABORAL") && !rowJoin.includes("PERSONAL")) {
+          currentArea = "laboral";
+          continue;
+        }
+
+        // Detectar fila de encabezados
+        const headerEntry = Object.entries(cells).find(([, v]) => String(v).trim().toLowerCase() === "tarea" || String(v).trim().toLowerCase() === "título" || String(v).trim().toLowerCase() === "titulo");
+        if (headerEntry) {
+          colMap = { check: "", title: headerEntry[0], prio: "", date: "", status: "", area: "" };
+          Object.entries(cells).forEach(([col, v]) => {
+            if (col === colMap.title) return;
+            const lv = String(v).trim().toLowerCase();
+            if (lv.includes("verif") || lv.includes("check")) colMap.check = col;
+            else if (lv.includes("prior")) colMap.prio = col;
+            else if (lv.includes("fecha")) colMap.date = col;
+            else if (lv.includes("estado")) colMap.status = col;
+            else if (lv === "tipo" || lv === "área" || lv === "area") colMap.area = col;
+          });
+          continue;
+        }
+
+        const rawTitle = cells[colMap.title];
+        if (rawTitle === undefined || rawTitle === null || typeof rawTitle === "boolean" || typeof rawTitle === "number") continue;
+        const titleStr = String(rawTitle).trim();
+        if (!titleStr) continue;
+        const upTitle = titleStr.toUpperCase();
+        if (upTitle.includes("PROGRAMADOR DE TAREAS") || upTitle.includes("ORGANIZADOR DE TAREAS") || upTitle.startsWith("TOTAL ") || upTitle === "PARA HOY") continue;
+
+        const { title, notes } = splitTitleAndNotes(titleStr);
+        if (!title) continue;
+
+        let area = currentArea;
+        if (colMap.area && cells[colMap.area]) {
+          const av = String(cells[colMap.area]).toLowerCase();
+          if (av.includes("pers")) area = "personal";
+          else if (av.includes("lab")) area = "laboral";
+        }
+        const priority = normalizePrioValue(colMap.prio ? cells[colMap.prio] : "media");
+        const date = parseAnyDateValue(colMap.date ? cells[colMap.date] : "");
+        const chkVal = colMap.check ? cells[colMap.check] : false;
+        const stVal = String(colMap.status ? cells[colMap.status] || "" : "").toLowerCase();
+        const done = chkVal === true || String(chkVal).toLowerCase() === "true" || stVal.includes("complet") || stVal.includes("hech");
+
+        extracted.push({ title, notes, area, priority, date, done });
+      }
+    }
+    return extracted;
+  }
+
+  function parseTasksFromCsv(text) {
+    const lines = String(text || "").split(/\r?\n/).filter((l) => l.trim());
+    if (!lines.length) return [];
+    const sep = lines[0].includes(";") ? ";" : ",";
+    const parseLine = (line) => {
+      const out = [];
+      let cur = "";
+      let inQ = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') { inQ = !inQ; continue; }
+        if (ch === sep && !inQ) { out.push(cur.trim()); cur = ""; continue; }
+        cur += ch;
+      }
+      out.push(cur.trim());
+      return out;
+    };
+    const headers = parseLine(lines[0]).map((h) => h.toLowerCase());
+    const idxTitle = headers.findIndex((h) => h.includes("tarea") || h.includes("título") || h.includes("titulo") || h.includes("desc"));
+    const idxArea = headers.findIndex((h, idx) => idx !== idxTitle && (h === "tipo" || h === "área" || h === "area"));
+    const idxPrio = headers.findIndex((h) => h.includes("prior"));
+    const idxDate = headers.findIndex((h) => h.includes("fecha"));
+    const idxDone = headers.findIndex((h) => h.includes("estado") || h.includes("verif"));
+    const startRow = idxTitle >= 0 ? 1 : 0;
+    const tCol = idxTitle >= 0 ? idxTitle : 0;
+    const out = [];
+    for (let i = startRow; i < lines.length; i++) {
+      const cols = parseLine(lines[i]);
+      const raw = cols[tCol];
+      if (!raw) continue;
+      const { title, notes } = splitTitleAndNotes(raw);
+      if (!title) continue;
+      const areaRaw = idxArea >= 0 ? String(cols[idxArea] || "").toLowerCase() : "";
+      const area = areaRaw.includes("pers") ? "personal" : "laboral";
+      const priority = normalizePrioValue(idxPrio >= 0 ? cols[idxPrio] : "media");
+      const date = parseAnyDateValue(idxDate >= 0 ? cols[idxDate] : "");
+      const doneRaw = idxDone >= 0 ? String(cols[idxDone] || "").toLowerCase() : "";
+      const done = doneRaw === "true" || doneRaw.includes("complet") || doneRaw.includes("hech");
+      out.push({ title, notes, area, priority, date, done });
+    }
+    return out;
+  }
+
   // Estado de UI efímero (persiste entre re-renders sin ensuciar la base)
   const nowInit = new Date();
   const ui = {
@@ -139,14 +454,16 @@
     restLeft: 90,
     restTimer: null,
     taskMode: "executor", // executor ("Enfoque Diario") | planner ("Agenda de Tareas")
-    plannerFilter: "all",
+    plannerFilter: "all", // all | overdue | hoy | futuro | nodate | done
     plannerSearch: "",
+    taskComposerOpen: false,
+    taskMobArea: "all", // all | laboral | personal (usado automáticamente en celular <=780px)
     pomoTotal: 25 * 60,
     pomoLeft: 25 * 60,
     pomoRunning: false,
     pomoTimer: null,
     pomoActiveTaskId: null,
-    pomoPhaseText: 'Oprime "Enfoque" en una tarea o inicia libre',
+    pomoPhaseText: 'Pulsa "▶ Enfoque" en cualquier tarea o inicia libre',
     ccSimDay: null, // null = Hoy real
     habitChartLabel: "Toca un día"
   };
@@ -161,7 +478,7 @@
     const btnStart = document.getElementById("los-btn-pomo-start");
     if (clk) clk.textContent = fmtTime(ui.pomoLeft);
     const ratio = ui.pomoTotal ? ui.pomoLeft / ui.pomoTotal : 1;
-    if (arc) arc.setAttribute("stroke-dashoffset", String((245 * (1 - ratio)).toFixed(1)));
+    if (arc) arc.setAttribute("stroke-dashoffset", String((175.9 * (1 - ratio)).toFixed(1)));
     if (bar) bar.style.width = `${Math.round(ratio * 100)}%`;
     if (phase) phase.textContent = ui.pomoPhaseText;
     if (btnStart) btnStart.textContent = ui.pomoRunning ? "Pausar" : (ui.pomoLeft === 0 ? "Nuevo" : "Iniciar");
@@ -232,8 +549,8 @@
     const lo = ensureLifeOS(db);
     const today = localDateISO(0);
 
-    // 1. Tareas
-    const todayTasks = lo.tasks.filter((t) => t.date <= today);
+    // 1. Tareas (solo tareas con fecha <= hoy cuentan en Enfoque Diario; sin fecha van a Agenda)
+    const todayTasks = lo.tasks.filter((t) => Boolean(t.date) && t.date <= today);
     const todayTasksDone = todayTasks.filter((t) => t.done).length;
     const taskPct = todayTasks.length ? Math.round((todayTasksDone / todayTasks.length) * 100) : 0;
 
@@ -673,227 +990,258 @@
     const lo = ensureLifeOS(db);
     const today = localDateISO(0);
 
-    const todayAll = lo.tasks.filter((t) => t.date <= today);
-    const todayDone = todayAll.filter((t) => t.done).length;
-    const pctToday = todayAll.length ? Math.round((todayDone / todayAll.length) * 100) : 0;
-
-    const wToday = todayAll.filter((t) => t.area === "laboral");
-    const wDone = wToday.filter((t) => t.done).length;
-    const pctWork = wToday.length ? Math.round((wDone / wToday.length) * 100) : 0;
-
-    const pToday = todayAll.filter((t) => t.area === "personal");
-    const pDone = pToday.filter((t) => t.done).length;
-    const pctPers = pToday.length ? Math.round((pDone / pToday.length) * 100) : 0;
+    const allTasks = lo.tasks;
+    const focusPool = allTasks.filter((t) => Boolean(t.date) && t.date <= today); // Hoy + Atrasadas
+    const overdueList = allTasks.filter((t) => !t.done && Boolean(t.date) && t.date < today);
+    const todayExactList = allTasks.filter((t) => t.date === today);
+    const futureList = allTasks.filter((t) => !t.done && Boolean(t.date) && t.date > today);
+    const noDateList = allTasks.filter((t) => !t.done && !t.date);
+    const doneAllCount = allTasks.filter((t) => t.done).length;
 
     const isExec = ui.taskMode === "executor";
-    let list = isExec ? todayAll.slice() : lo.tasks.slice();
-    if (!isExec) {
-      if (ui.plannerFilter === "hoy") list = list.filter((t) => t.date <= today);
-      else if (ui.plannerFilter === "futuro") list = list.filter((t) => t.date > today && !t.done);
-      else if (ui.plannerFilter === "done") list = list.filter((t) => t.done);
-      if (ui.plannerSearch.trim()) {
-        const q = ui.plannerSearch.trim().toLowerCase();
-        list = list.filter((t) => t.title.toLowerCase().includes(q));
-      }
+    const metricPool = isExec && focusPool.length > 0 ? focusPool : allTasks;
+    const poolDone = metricPool.filter((t) => t.done).length;
+    const pctRing = metricPool.length ? Math.round((poolDone / metricPool.length) * 100) : 0;
+
+    const wPool = metricPool.filter((t) => t.area === "laboral");
+    const pctWork = wPool.length ? Math.round((wPool.filter((t) => t.done).length / wPool.length) * 100) : 0;
+    const pPool = metricPool.filter((t) => t.area === "personal");
+    const pctPers = pPool.length ? Math.round((pPool.filter((t) => t.done).length / pPool.length) * 100) : 0;
+
+    let list = isExec ? focusPool.slice() : allTasks.slice();
+    if (ui.plannerFilter === "overdue") list = list.filter((t) => !t.done && Boolean(t.date) && t.date < today);
+    else if (ui.plannerFilter === "hoy") list = list.filter((t) => t.date === today);
+    else if (ui.plannerFilter === "futuro") list = list.filter((t) => !t.done && Boolean(t.date) && t.date > today);
+    else if (ui.plannerFilter === "nodate") list = list.filter((t) => !t.done && !t.date);
+    else if (ui.plannerFilter === "done") list = list.filter((t) => t.done);
+
+    if (ui.plannerSearch.trim()) {
+      const q = ui.plannerSearch.trim().toLowerCase();
+      list = list.filter((t) =>
+        String(t.title || "").toLowerCase().includes(q) ||
+        String(t.notes || "").toLowerCase().includes(q)
+      );
     }
 
     const sortFn = (a, b) =>
       Number(a.done) - Number(b.done) ||
       (PRIO_WEIGHT[b.priority] || 2) - (PRIO_WEIGHT[a.priority] || 2) ||
-      String(a.date).localeCompare(String(b.date));
+      (a.date || "9999-99-99").localeCompare(b.date || "9999-99-99");
 
     const workList = list.filter((t) => t.area === "laboral").sort(sortFn);
     const persList = list.filter((t) => t.area === "personal").sort(sortFn);
 
     const pomoToday = getTodayPomodoroCount(lo);
     const pomoRatio = ui.pomoTotal ? ui.pomoLeft / ui.pomoTotal : 1;
-    const activeTask = lo.tasks.find((x) => Number(x.id) === Number(ui.pomoActiveTaskId) && !x.done);
+    const activeTask = allTasks.find((x) => Number(x.id) === Number(ui.pomoActiveTaskId) && !x.done);
     const activePresetMin = Math.round(ui.pomoTotal / 60);
 
-    const renderRow = (t) => {
-      const isTodayOrPast = t.date <= today;
+    const renderCard = (t) => {
+      const dbadge = getTaskDateBadge(t, today);
       const isFocusing = Number(ui.pomoActiveTaskId) === Number(t.id) && !t.done;
       const prioCls = t.priority === "alta" ? "prio-alta" : t.priority === "baja" ? "prio-baja" : "prio-media";
-      const dateBtn = isExec
-        ? (!t.done ? `<button type="button" class="los-icon-act" data-los-set-date="${t.id}:tomorrow">→ Mañana</button>` : "")
-        : (!isTodayOrPast && !t.done ? `<button type="button" class="los-icon-act" style="color:var(--los-sand)" data-los-set-date="${t.id}:today">↑ Hoy</button>` : "");
+      const moveBtn = !t.done
+        ? (t.date !== today
+            ? `<button type="button" class="los-btn-mini" data-los-set-date="${t.id}:today">↑ Hoy</button>`
+            : `<button type="button" class="los-btn-mini" data-los-set-date="${t.id}:tomorrow">→ Mañana</button>`)
+        : "";
 
       return `
-        <div class="los-task-row ${isFocusing ? "in-focus" : ""}">
-          <div style="display:flex;align-items:center;gap:11px;min-width:0;flex:1;">
-            <button type="button" class="los-task-check ${t.area === "laboral" ? "work" : "pers"}" data-los-toggle-task="${t.id}" data-done="${t.done}">${t.done ? "✓" : ""}</button>
-            <div style="min-width:0;">
+        <article class="los-task-card ${isFocusing ? "in-focus" : ""} ${t.done ? "is-done" : ""}">
+          <div class="los-task-top">
+            <button type="button" class="los-task-check ${t.area === "laboral" ? "work" : "pers"}" data-los-toggle-task="${t.id}" data-done="${t.done}" aria-label="Marcar completada">${t.done ? "✓" : ""}</button>
+            <div class="los-task-body">
               <div class="los-task-title ${t.done ? "done" : ""}">${esc(t.title)}</div>
-              <div class="los-row-wrap" style="gap:6px;margin-top:4px;">
-                <span class="los-prio-pill ${prioCls}">${PRIO_LABELS[t.priority] || "Media"}</span>
-                <span class="los-date-pill ${isTodayOrPast ? "today-tag" : ""}">${esc(fmtDateLabel(t.date))}</span>
-              </div>
+              ${t.notes ? `<div class="los-task-notes">${esc(t.notes)}</div>` : ""}
             </div>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-            ${!t.done ? `<button type="button" class="los-btn-focus-task" data-los-focus-task="${t.id}" data-focusing="${isFocusing && ui.pomoRunning}">${isFocusing && ui.pomoRunning ? "● En enfoque" : "Enfoque"}</button>` : ""}
-            ${dateBtn}
-            <button type="button" class="los-icon-act" data-los-del-task="${t.id}" aria-label="Eliminar tarea">✕</button>
+          <div class="los-task-foot">
+            <div class="los-row-wrap" style="gap:5px;">
+              <span class="los-prio-pill ${prioCls}">${PRIO_LABELS[t.priority] || "Media"}</span>
+              <span class="los-date-pill ${dbadge.cls}">${esc(dbadge.text)}</span>
+            </div>
+            <div class="los-task-acts">
+              ${!t.done ? `<button type="button" class="los-btn-focus-task" data-los-focus-task="${t.id}" data-focusing="${isFocusing && ui.pomoRunning}">${isFocusing && ui.pomoRunning ? "● En enfoque" : "▶ Enfoque"}</button>` : ""}
+              ${moveBtn}
+              <button type="button" class="los-btn-mini" data-los-del-task="${t.id}" aria-label="Eliminar tarea">✕</button>
+            </div>
           </div>
-        </div>`;
+        </article>`;
     };
 
+    const mobHideWork = ui.taskMobArea === "personal" ? "los-mob-hide" : "";
+    const mobHidePers = ui.taskMobArea === "laboral" ? "los-mob-hide" : "";
+
     return `
-      <div class="los-wrap los-stack-lg">
-        <!-- Hero principal de Tareas -->
-        <div class="los-hero amber-hero">
-          <div class="los-row-between" style="align-items:center;gap:22px;">
-            <div style="flex:1;min-width:230px;">
+      <div class="los-wrap los-tasks-v31">
+        <!-- 1. HERO COMPACTO CON ANILLO CONCÉNTRICO Y 4 KPIs -->
+        <section class="los-t-hero">
+          <div class="los-t-hero-top">
+            <div style="min-width:0;flex:1;">
               <div class="los-eyebrow">Tareas · Ámbar y Arena</div>
               <h1 class="los-display">Tareas</h1>
-              <p class="los-subtitle">Organiza tus pendientes con fecha y prioridad en <strong>Agenda de Tareas</strong> y enfócate en lo de hoy dentro de <strong>Enfoque Diario</strong>.</p>
-              <div class="los-metric-strip" style="margin-top:18px;">
-                <div><div class="los-metric-val tabular">${pctToday}%</div><div class="los-metric-lbl">${todayDone} de ${todayAll.length} hoy</div></div>
-                <div><div class="los-metric-val tabular" style="color:var(--los-amber)">${pctWork}%</div><div class="los-metric-lbl">Laboral (${wDone}/${wToday.length})</div></div>
-                <div><div class="los-metric-val tabular" style="color:var(--los-sand)">${pctPers}%</div><div class="los-metric-lbl">Personal (${pDone}/${pToday.length})</div></div>
-              </div>
+              <p class="los-subtitle">Enfócate en lo importante del día o gestiona toda tu agenda con prioridades, notas y Pomodoro.</p>
             </div>
-            <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
-              <svg width="134" height="134" viewBox="0 0 134 134" aria-label="Cumplimiento de tareas hoy">
-                <circle cx="67" cy="67" r="53" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="11"/>
-                <circle cx="67" cy="67" r="53" fill="none" stroke="#e88b3a" stroke-width="11"
-                  stroke-linecap="round" stroke-dasharray="333" stroke-dashoffset="${(333 * (1 - pctWork / 100)).toFixed(1)}" transform="rotate(-90 67 67)"/>
-                <circle cx="67" cy="67" r="38" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10"/>
-                <circle cx="67" cy="67" r="38" fill="none" stroke="#f3c376" stroke-width="10"
-                  stroke-linecap="round" stroke-dasharray="238.7" stroke-dashoffset="${(238.7 * (1 - pctPers / 100)).toFixed(1)}" transform="rotate(-90 67 67)"/>
-                <text x="67" y="66" text-anchor="middle" fill="var(--los-ink)" font-size="21" font-weight="800" class="tabular">${pctToday}%</text>
-                <text x="67" y="82" text-anchor="middle" fill="var(--los-ink-3)" font-size="10" font-weight="700">HOY</text>
-              </svg>
-              <div class="los-stack-sm" style="font-size:12px;">
-                <div class="los-row-wrap" style="gap:7px;"><span class="los-dot" style="background:var(--los-amber)"></span><span><strong>Laboral</strong></span></div>
-                <div class="los-row-wrap" style="gap:7px;"><span class="los-dot" style="background:var(--los-sand)"></span><span><strong>Personal</strong></span></div>
-                <div style="font-size:11.5px;color:var(--los-ink-3);margin-top:4px;">${lo.tasks.length} tareas en Agenda</div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Temporizador Pomodoro Horizontal debajo de la gráfica principal (SIN desplegable de tarea) -->
-        <div id="los-pomo-banner" class="los-pomo-banner">
-          <div class="los-pomo-dial-sm">
-            <svg width="92" height="92" viewBox="0 0 92 92">
-              <circle cx="46" cy="46" r="39" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="7"/>
-              <circle id="los-pomo-arc" cx="46" cy="46" r="39" fill="none" stroke="#e88b3a" stroke-width="7"
-                stroke-linecap="round" stroke-dasharray="245" stroke-dashoffset="${(245 * (1 - pomoRatio)).toFixed(1)}" transform="rotate(-90 46 46)"/>
+            <svg width="88" height="88" viewBox="0 0 100 100" style="flex-shrink:0;" aria-label="Cumplimiento de tareas">
+              <circle cx="50" cy="50" r="40" fill="none" stroke="var(--los-ring-track)" stroke-width="8.5"/>
+              <circle cx="50" cy="50" r="40" fill="none" stroke="var(--los-amber)" stroke-width="8.5"
+                stroke-linecap="round" stroke-dasharray="251.3" stroke-dashoffset="${(251.3 * (1 - pctWork / 100)).toFixed(1)}" transform="rotate(-90 50 50)"/>
+              <circle cx="50" cy="50" r="29" fill="none" stroke="var(--los-ring-track)" stroke-width="7.5"/>
+              <circle cx="50" cy="50" r="29" fill="none" stroke="var(--los-sand)" stroke-width="7.5"
+                stroke-linecap="round" stroke-dasharray="182.2" stroke-dashoffset="${(182.2 * (1 - pctPers / 100)).toFixed(1)}" transform="rotate(-90 50 50)"/>
+              <text x="50" y="54" text-anchor="middle" fill="var(--los-ink)" font-size="17" font-weight="800" class="tabular">${pctRing}%</text>
             </svg>
-            <span id="los-pomo-clock" class="los-pomo-dial-clock tabular">${fmtTime(ui.pomoLeft)}</span>
           </div>
-          <div class="los-stack-sm" style="width:100%;min-width:0;">
-            <div class="los-row-between">
-              <div class="los-row-wrap" style="gap:10px;">
-                <span class="los-eyebrow sand">Temporizador Pomodoro</span>
-                <span id="los-pomo-phase" style="font-size:12px;color:var(--los-ink-2);">${esc(ui.pomoPhaseText)}</span>
-              </div>
-              <div class="los-row-wrap" style="gap:8px;">
-                <span style="font-size:11.5px;color:var(--los-ink-3);">Bloques hoy:</span>
+          <div class="los-kpi-grid">
+            <div class="los-kpi-chip"><div class="los-kpi-num tabular">${allTasks.length}</div><div class="los-kpi-lbl">Total tareas</div></div>
+            <div class="los-kpi-chip ${overdueList.length ? "is-alert" : ""}"><div class="los-kpi-num tabular" style="color:${overdueList.length ? "var(--los-overdue)" : "var(--los-ink)"}">${overdueList.length}</div><div class="los-kpi-lbl">Atrasadas</div></div>
+            <div class="los-kpi-chip"><div class="los-kpi-num tabular" style="color:var(--los-sand)">${todayExactList.length}</div><div class="los-kpi-lbl">Para hoy</div></div>
+            <div class="los-kpi-chip"><div class="los-kpi-num tabular" style="color:var(--los-fit-emerald)">${doneAllCount}</div><div class="los-kpi-lbl">Completadas</div></div>
+          </div>
+        </section>
+
+        <!-- 2. TEMPORIZADOR POMODORO HORIZONTAL COMPACTO (DEBAJO DEL HERO, SIN DESPLEGABLE) -->
+        <section id="los-pomo-banner" class="los-pomo-compact">
+          <div class="los-pomo-dial-compact">
+            <svg width="68" height="68" viewBox="0 0 68 68">
+              <circle cx="34" cy="34" r="28" fill="none" stroke="var(--los-ring-track)" stroke-width="5.5"/>
+              <circle id="los-pomo-arc" cx="34" cy="34" r="28" fill="none" stroke="var(--los-amber)" stroke-width="5.5"
+                stroke-linecap="round" stroke-dasharray="175.9" stroke-dashoffset="${(175.9 * (1 - pomoRatio)).toFixed(1)}" transform="rotate(-90 34 34)"/>
+            </svg>
+            <span id="los-pomo-clock" class="los-pomo-clock-compact tabular">${fmtTime(ui.pomoLeft)}</span>
+          </div>
+          <div class="los-pomo-mid">
+            <div class="los-row-between" style="gap:6px;">
+              <span class="los-eyebrow sand">Pomodoro</span>
+              <div class="los-row-wrap" style="gap:6px;">
+                <span style="font-size:11px;color:var(--los-ink-3);">Bloques hoy:</span>
                 <div class="los-pomo-dots">
                   ${[0, 1, 2, 3].map((i) => `<span class="los-pomo-dot ${i < pomoToday ? "filled" : ""}"></span>`).join("")}
                 </div>
               </div>
             </div>
             <div class="los-pomo-bar-track"><div id="los-pomo-bar" class="los-pomo-bar-fill" style="width:${Math.round(pomoRatio * 100)}%"></div></div>
-            <div class="los-row-between">
-              <div class="los-seg-group">
+            <div class="los-row-between los-pomo-subrow" style="gap:6px;">
+              <span id="los-pomo-phase" class="los-pomo-status-txt" style="color:${activeTask ? "var(--los-sand)" : "var(--los-ink-2)"};">
+                ${activeTask ? `● Enfoque: ${esc(activeTask.title)}` : esc(ui.pomoPhaseText)}
+              </span>
+              <div class="los-row-wrap" style="gap:4px;">
                 ${[25, 50, 15, 5].map((mins) => `
-                  <button type="button" class="los-seg-btn" data-los-pomo-mode="${mins}" data-active="${activePresetMin === mins}">
-                    ${mins === 5 ? "Descanso 5m" : `${mins} min`}
+                  <button type="button" class="los-pomo-preset" data-los-pomo-mode="${mins}" data-active="${activePresetMin === mins}">
+                    ${mins === 5 ? "5m desc" : `${mins}m`}
                   </button>`).join("")}
               </div>
-              <span style="font-size:12px;color:var(--los-sand);font-weight:700;">${activeTask ? `● Enfoque: ${esc(activeTask.title)}` : ""}</span>
             </div>
           </div>
-          <div class="los-row-wrap" style="justify-content:center;">
+          <div class="los-pomo-acts">
             <button id="los-btn-pomo-start" type="button" class="los-btn-amber" data-los-pomo-act="toggle">${ui.pomoRunning ? "Pausar" : (ui.pomoLeft === 0 ? "Nuevo" : "Iniciar")}</button>
             <button type="button" class="los-btn-soft" data-los-pomo-act="reset">Reiniciar</button>
             <button type="button" class="los-btn-soft" data-los-pomo-act="finish">✓ Cerrar</button>
           </div>
-        </div>
+        </section>
 
-        <!-- Selector Enfoque Diario vs Agenda de Tareas -->
-        <div class="los-row-between">
+        <!-- 3. TABS ENFOQUE DIARIO / AGENDA DE TAREAS + NUEVA TAREA + IMPORTAR EXCEL -->
+        <div class="los-row-between los-tasks-bar">
           <div class="los-mode-switch" role="tablist">
             <button type="button" class="los-mode-tab" data-los-task-mode="executor" data-active="${isExec}">
-              <span>Enfoque Diario</span><span class="los-mode-badge tabular">${todayAll.length}</span>
+              <span>Enfoque Diario</span><span class="los-mode-badge tabular">${focusPool.length}</span>
             </button>
             <button type="button" class="los-mode-tab" data-los-task-mode="planner" data-active="${!isExec}">
-              <span>Agenda de Tareas</span><span class="los-mode-badge tabular">${lo.tasks.length}</span>
+              <span>Agenda de Tareas</span><span class="los-mode-badge tabular">${allTasks.length}</span>
             </button>
           </div>
-          <span style="font-size:12px;color:var(--los-ink-2);">
-            ${isExec ? "Solo tus tareas de hoy. Oprime 'Enfoque' en cualquier tarea para activar el Pomodoro." : "Todas tus tareas programadas con fecha y prioridad."}
-          </span>
+          <div class="los-row-wrap los-tasks-cta-row">
+            <button type="button" class="los-btn-amber" data-los-toggle-composer="1">${ui.taskComposerOpen ? "✕ Cerrar" : "+ Nueva tarea"}</button>
+            <label class="los-btn-soft los-import-lbl" for="los-import-tasks-input" title="Importar tareas desde Excel (.xlsx) o CSV">↑ Importar .xlsx</label>
+            <input id="los-import-tasks-input" type="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" style="display:none;" />
+          </div>
         </div>
 
-        <!-- Formulario Agregar Tarea con Fecha y Prioridad -->
-        <form id="los-form-task" class="los-panel los-stack-sm" style="border-color:rgba(243,195,118,0.22);">
-          <div class="los-row-wrap" style="gap:10px;align-items:flex-end;">
-            <div class="los-field-group" style="flex:2;min-width:200px;">
-              <label class="los-field-lbl amber-lbl" for="los-inp-task">Descripción de la tarea</label>
-              <input id="los-inp-task" class="los-input-pill" type="text" placeholder="Ej: Enviar informe financiero o renovar licencia" required />
-            </div>
-            <div class="los-field-group">
-              <label class="los-field-lbl amber-lbl" for="los-inp-area">Tipo</label>
-              <select id="los-inp-area" class="los-input-pill">
-                <option value="laboral" selected>Laboral</option>
-                <option value="personal">Personal</option>
-              </select>
-            </div>
-            <div class="los-field-group">
-              <label class="los-field-lbl amber-lbl" for="los-inp-date">Fecha</label>
-              <input id="los-inp-date" class="los-input-pill tabular" type="date" value="${today}" required />
-            </div>
-            <div class="los-field-group">
-              <label class="los-field-lbl amber-lbl" for="los-inp-priority">Prioridad</label>
-              <select id="los-inp-priority" class="los-input-pill">
-                <option value="alta">Alta</option>
-                <option value="media" selected>Media</option>
-                <option value="baja">Baja</option>
-              </select>
-            </div>
-            <button type="submit" class="los-btn-amber" style="height:39px;">+ Guardar</button>
-          </div>
-        </form>
-
-        <!-- Barra de búsqueda y filtros en Agenda de Tareas -->
-        ${!isExec ? `
-          <div class="los-row-between" style="gap:10px;">
-            <input id="los-inp-planner-search" class="los-input-pill" style="flex:1;min-width:200px;" type="text" value="${esc(ui.plannerSearch)}" placeholder="Buscar en tu Agenda de Tareas..." />
-            <div class="los-seg-group">
-              ${[
-                { id: "all", lbl: "Todas" },
-                { id: "hoy", lbl: "Hoy" },
-                { id: "futuro", lbl: "Futuras" },
-                { id: "done", lbl: "Completadas" }
-              ].map((f) => `<button type="button" class="los-seg-btn" data-los-plan-filter="${f.id}" data-active="${ui.plannerFilter === f.id}">${f.lbl}</button>`).join("")}
-            </div>
+        <!-- BANNER INTELIGENTE DE ATRASADAS -->
+        ${overdueList.length > 0 ? `
+          <div class="los-overdue-banner">
+            <span><strong>${overdueList.length} ${overdueList.length === 1 ? "tarea atrasada" : "tareas atrasadas"}</strong> pendientes de reprogramar.</span>
+            <button type="button" class="los-btn-soft los-overdue-btn" data-los-reschedule-overdue="1">Traer todas a Hoy →</button>
           </div>` : ""}
 
-        <!-- Dos Cuadros Diferenciados: Tareas Laborales y Tareas Personales -->
-        <div class="los-grid-2">
-          <div class="los-box-laboral">
+        <!-- FORMULARIO DESPLEGABLE (OCULTO POR DEFECTO PARA PRIORIZAR LECTURA INMEDIATA) -->
+        ${ui.taskComposerOpen ? `
+          <form id="los-form-task" class="los-composer">
+            <div class="los-field-group">
+              <label class="los-field-lbl amber-lbl" for="los-inp-task">Descripción de la tarea</label>
+              <input id="los-inp-task" class="los-input-pill" type="text" placeholder="Ej: Enviar informe financiero, verificar manifiestos..." required />
+            </div>
+            <div class="los-field-group">
+              <label class="los-field-lbl amber-lbl" for="los-inp-notes">Detalle o sub-puntos (opcional)</label>
+              <textarea id="los-inp-notes" class="los-input-pill" rows="2" placeholder="Ej: • Revisión casilleros&#10;• Planeación"></textarea>
+            </div>
+            <div class="los-composer-grid">
+              <div class="los-field-group">
+                <label class="los-field-lbl amber-lbl" for="los-inp-area">Tipo</label>
+                <select id="los-inp-area" class="los-input-pill">
+                  <option value="laboral" selected>Laboral</option>
+                  <option value="personal">Personal</option>
+                </select>
+              </div>
+              <div class="los-field-group">
+                <label class="los-field-lbl amber-lbl" for="los-inp-priority">Prioridad</label>
+                <select id="los-inp-priority" class="los-input-pill">
+                  <option value="alta">Alta</option>
+                  <option value="media" selected>Media</option>
+                  <option value="baja">Baja</option>
+                </select>
+              </div>
+              <div class="los-field-group">
+                <label class="los-field-lbl amber-lbl" for="los-inp-date">Fecha (opcional)</label>
+                <input id="los-inp-date" class="los-input-pill tabular" type="date" value="${today}" />
+              </div>
+            </div>
+            <div class="los-row-between">
+              <span style="font-size:11.5px;color:var(--los-ink-3);">Puedes dejar la fecha vacía si es un pendiente abierto sin día fijo.</span>
+              <button type="submit" class="los-btn-amber">+ Guardar tarea</button>
+            </div>
+          </form>` : ""}
+
+        <!-- BUSCADOR + FILTROS DESLIZABLES POR ESTADO (SIN CATEGORÍAS) -->
+        <input id="los-inp-planner-search" class="los-input-pill" style="width:100%;" type="search" value="${esc(ui.plannerSearch)}" placeholder="Buscar tarea, nota o palabra clave..." />
+
+        <div class="los-filter-scroll">
+          <button type="button" class="los-chip-flt" data-los-plan-filter="all" data-active="${ui.plannerFilter === "all"}">Todas (${isExec ? focusPool.length : allTasks.length})</button>
+          <button type="button" class="los-chip-flt" data-los-plan-filter="overdue" data-active="${ui.plannerFilter === "overdue"}">Atrasadas (${overdueList.length})</button>
+          <button type="button" class="los-chip-flt" data-los-plan-filter="hoy" data-active="${ui.plannerFilter === "hoy"}">Hoy (${todayExactList.length})</button>
+          ${!isExec ? `<button type="button" class="los-chip-flt" data-los-plan-filter="futuro" data-active="${ui.plannerFilter === "futuro"}">Futuras (${futureList.length})</button>` : ""}
+          ${!isExec ? `<button type="button" class="los-chip-flt" data-los-plan-filter="nodate" data-active="${ui.plannerFilter === "nodate"}">Sin fecha (${noDateList.length})</button>` : ""}
+          <button type="button" class="los-chip-flt" data-los-plan-filter="done" data-active="${ui.plannerFilter === "done"}">Completadas (${doneAllCount})</button>
+        </div>
+
+        <!-- PESTAÑAS RÁPIDAS AUTOMÁTICAS EN CELULAR (OCULTAS EN COMPUTADOR) -->
+        <div class="los-area-tabs-mob">
+          <button type="button" class="los-area-tab-btn" data-los-mob-area="all" data-active="${ui.taskMobArea === "all"}">Todas (${workList.length + persList.length})</button>
+          <button type="button" class="los-area-tab-btn" data-los-mob-area="laboral" data-active="${ui.taskMobArea === "laboral"}">Laboral (${workList.length})</button>
+          <button type="button" class="los-area-tab-btn" data-los-mob-area="personal" data-active="${ui.taskMobArea === "personal"}">Personal (${persList.length})</button>
+        </div>
+
+        <!-- DOS CUADROS DIFERENCIADOS: TAREAS LABORALES Y TAREAS PERSONALES -->
+        <div class="los-tasks-grid">
+          <section class="los-box-laboral ${mobHideWork}">
             <div class="los-box-header">
               <div class="los-box-title"><span class="los-dot" style="background:var(--los-amber);width:10px;height:10px;"></span><span style="color:var(--los-amber)">Tareas Laborales</span></div>
               <span class="los-pill-count tabular">${workList.filter((t) => t.done).length}/${workList.length}</span>
             </div>
             <div class="los-stack-sm">
-              ${workList.length ? workList.map(renderRow).join("") : `<div style="font-size:12.5px;color:var(--los-ink-3);padding:14px;text-align:center;">Sin tareas laborales aquí.</div>`}
+              ${workList.length ? workList.map(renderCard).join("") : `<div style="font-size:12.5px;color:var(--los-ink-3);padding:16px;text-align:center;">Sin tareas laborales aquí.</div>`}
             </div>
-          </div>
+          </section>
 
-          <div class="los-box-personal">
+          <section class="los-box-personal ${mobHidePers}">
             <div class="los-box-header">
               <div class="los-box-title"><span class="los-dot" style="background:var(--los-sand);width:10px;height:10px;"></span><span style="color:var(--los-sand)">Tareas Personales</span></div>
               <span class="los-pill-count tabular">${persList.filter((t) => t.done).length}/${persList.length}</span>
             </div>
             <div class="los-stack-sm">
-              ${persList.length ? persList.map(renderRow).join("") : `<div style="font-size:12.5px;color:var(--los-ink-3);padding:14px;text-align:center;">Sin tareas personales aquí.</div>`}
+              ${persList.length ? persList.map(renderCard).join("") : `<div style="font-size:12.5px;color:var(--los-ink-3);padding:16px;text-align:center;">Sin tareas personales aquí.</div>`}
             </div>
-          </div>
+          </section>
         </div>
       </div>`;
   }
@@ -1468,24 +1816,93 @@
       formTask.addEventListener("submit", (ev) => {
         ev.preventDefault();
         const titleEl = mainEl.querySelector("#los-inp-task");
+        const notesEl = mainEl.querySelector("#los-inp-notes");
         const areaEl = mainEl.querySelector("#los-inp-area");
         const dateEl = mainEl.querySelector("#los-inp-date");
         const prioEl = mainEl.querySelector("#los-inp-priority");
         const title = String(titleEl?.value || "").trim();
         if (!title) return;
+        const notes = String(notesEl?.value || "").trim();
+        const rawDate = String(dateEl?.value || "").trim();
+        const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : "";
         const D = window.MisGastosData;
         const id = D && typeof D.allocId === "function" ? D.allocId(db) : Date.now();
         lo.tasks.push({
           id,
           title,
+          notes,
           area: areaEl?.value === "personal" ? "personal" : "laboral",
-          date: /^\d{4}-\d{2}-\d{2}$/.test(dateEl?.value || "") ? dateEl.value : localDateISO(0),
+          date,
           priority: ["alta", "media", "baja"].includes(prioEl?.value) ? prioEl.value : "media",
           done: false
         });
+        ui.taskComposerOpen = false;
+        if (!date) ui.taskMode = "planner";
         ctx.persist();
         ctx.showToast("Tarea guardada");
         ctx.renderAll();
+      });
+    }
+
+    const importTasksInp = mainEl.querySelector("#los-import-tasks-input");
+    if (importTasksInp) {
+      importTasksInp.addEventListener("change", async (ev) => {
+        const file = ev.target.files?.[0];
+        if (!file) return;
+        try {
+          const fname = String(file.name || "");
+          let imported = [];
+          if (fname.toLowerCase().endsWith(".xlsx")) {
+            const buf = await file.arrayBuffer();
+            imported = await parseTasksFromXlsx(buf);
+          } else {
+            const txt = await file.text();
+            imported = parseTasksFromCsv(txt);
+          }
+          if (!imported.length) {
+            ctx.showToast("No se encontraron tareas válidas en el archivo");
+            ev.target.value = "";
+            return;
+          }
+          const existingKeys = new Set(
+            lo.tasks.map((t) => `${t.area}|${String(t.title || "").trim().toLowerCase()}`)
+          );
+          const D = window.MisGastosData;
+          let added = 0;
+          let skipped = 0;
+          imported.forEach((it) => {
+            const key = `${it.area}|${it.title.toLowerCase()}`;
+            if (existingKeys.has(key)) {
+              skipped++;
+              return;
+            }
+            existingKeys.add(key);
+            const id = D && typeof D.allocId === "function" ? D.allocId(db) : (Date.now() + added);
+            lo.tasks.push({
+              id,
+              title: it.title,
+              notes: it.notes || "",
+              area: it.area,
+              date: it.date || "",
+              priority: it.priority || "media",
+              done: Boolean(it.done)
+            });
+            added++;
+          });
+          if (added > 0) {
+            ui.taskMode = "planner";
+            ui.plannerFilter = "all";
+            ctx.persist();
+            const extra = skipped > 0 ? ` (${skipped} ya existían)` : "";
+            ctx.showToast(`✓ ${added} ${added === 1 ? "tarea importada" : "tareas importadas"} de ${fname}${extra}`);
+            ctx.renderAll();
+          } else {
+            ctx.showToast(`Todas las tareas de ${fname} ya estaban cargadas`);
+          }
+        } catch (err) {
+          ctx.showToast(err?.message || "No se pudo leer el archivo Excel/CSV");
+        }
+        ev.target.value = "";
       });
     }
 
@@ -1656,10 +2073,44 @@
         return;
       }
 
-      // Tareas: Tabs, Filtros, Check, Enfoque, Mover fecha, Borrar con Deshacer
+      // Tareas: Tabs, Filtros, Composer, Atrasadas, Área móvil, Check, Enfoque, Mover fecha, Borrar con Deshacer
       const tMode = target.closest("[data-los-task-mode]");
       if (tMode) {
         ui.taskMode = tMode.getAttribute("data-los-task-mode");
+        ui.plannerFilter = "all";
+        ctx.renderAll();
+        return;
+      }
+      const togComp = target.closest("[data-los-toggle-composer]");
+      if (togComp) {
+        ui.taskComposerOpen = !ui.taskComposerOpen;
+        ctx.renderAll();
+        if (ui.taskComposerOpen) {
+          const inp = document.getElementById("los-inp-task");
+          if (inp) inp.focus();
+        }
+        return;
+      }
+      const reschBtn = target.closest("[data-los-reschedule-overdue]");
+      if (reschBtn) {
+        const today = localDateISO(0);
+        let moved = 0;
+        lo.tasks.forEach((t) => {
+          if (!t.done && Boolean(t.date) && t.date < today) {
+            t.date = today;
+            moved++;
+          }
+        });
+        if (moved > 0) {
+          ctx.persist();
+          ctx.showToast(`✓ ${moved} ${moved === 1 ? "tarea movida" : "tareas movidas"} a Hoy`);
+          ctx.renderAll();
+        }
+        return;
+      }
+      const mobAreaBtn = target.closest("[data-los-mob-area]");
+      if (mobAreaBtn) {
+        ui.taskMobArea = mobAreaBtn.getAttribute("data-los-mob-area") || "all";
         ctx.renderAll();
         return;
       }
@@ -2057,11 +2508,11 @@
     const lo = ensureLifeOS(db);
     const hits = [];
     lo.tasks.forEach((t) => {
-      if (String(t.title || "").toLowerCase().includes(qLower)) {
+      if (String(t.title || "").toLowerCase().includes(qLower) || String(t.notes || "").toLowerCase().includes(qLower)) {
         hits.push({
           kind: "Tarea",
           title: t.title,
-          sub: `${t.area === "laboral" ? "Laboral" : "Personal"} · ${PRIO_LABELS[t.priority] || "Media"} · ${fmtDateLabel(t.date)}`,
+          sub: `${t.area === "laboral" ? "Laboral" : "Personal"} · ${PRIO_LABELS[t.priority] || "Media"} · ${t.date ? fmtDateLabel(t.date) : "Sin fecha"}`,
           amount: t.done ? "✓ Lista" : "Pendiente",
           route: "tasks",
           month: ""

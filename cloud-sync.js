@@ -1,5 +1,5 @@
 /* ============================================================================
- * NÓMADE v3.0.0 — Motor Automático Multidispositivo (Web · Android APK · iPhone)
+ * NÓMADE v3.1.0 — Motor Automático Multidispositivo (Web · Android APK · iPhone)
  * Cola explícita por registro (cero pérdida) + Pull paralelo + 401 auto-refresh
  * Aislamiento por user_id + Monetización lista (inactiva) + Ley 1581 / AES-256
  * ============================================================================ */
@@ -34,7 +34,7 @@
     const anonKey = String(sb.anonKey || "").trim();
     const billing = c.billing || { enabled: false, enforceLimits: false, provider: "none", plans: {} };
     return {
-      appVersion: c.appVersion || "3.0.0",
+      appVersion: c.appVersion || "3.1.0",
       privacyVersion: c.privacyVersion || "2026-12-05",
       termsVersion: c.termsVersion || "2026-12-05",
       androidOAuthRedirect: c.androidOAuthRedirect || "com.misgastos.finanzas://auth-callback",

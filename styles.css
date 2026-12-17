@@ -4337,6 +4337,489 @@ input[type="date"].los-input-pill { color-scheme: dark; }
   .los-cal-dot-mob { display: block; }
 }
 
+/* ============================================================================
+ * NÓMADE v3.1.0 — SECCIÓN TAREAS ESPACIOSA (ADAPTACIÓN AUTOMÁTICA POR DISPOSITIVO)
+ * ============================================================================ */
+:root,
+[data-theme="dark"] {
+  --los-overdue: #f87171;
+  --los-overdue-bg: rgba(248, 113, 113, 0.14);
+  --los-overdue-bd: rgba(248, 113, 113, 0.36);
+  --los-future: #93c5fd;
+  --los-future-bg: rgba(147, 197, 253, 0.12);
+}
+
+[data-theme="light"] {
+  --los-overdue: #dc2626;
+  --los-overdue-bg: #fef2f2;
+  --los-overdue-bd: #fca5a5;
+  --los-future: #1d4ed8;
+  --los-future-bg: #eff6ff;
+}
+
+.los-tasks-v31 {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+}
+
+.los-t-hero {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, #141210 0%, #0b0b0e 65%, #08080a 100%);
+  border: 1px solid rgba(232, 139, 58, 0.24);
+  border-radius: 22px;
+  padding: 18px 20px;
+  box-shadow: var(--los-shadow);
+}
+
+.los-t-hero::after {
+  content: "";
+  position: absolute;
+  width: 240px;
+  height: 240px;
+  right: -70px;
+  top: -90px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(232, 139, 58, 0.22), transparent 70%);
+  pointer-events: none;
+}
+
+.los-t-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.los-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.los-kpi-chip {
+  padding: 9px 11px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--los-hairline);
+}
+
+.los-kpi-chip.is-alert {
+  background: rgba(248, 113, 113, 0.08);
+  border-color: var(--los-overdue-bd);
+}
+
+.los-kpi-num {
+  font-size: 19px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+
+.los-kpi-lbl {
+  font-size: 11px;
+  color: var(--los-ink-2);
+  margin-top: 2px;
+}
+
+/* Pomodoro horizontal compacto debajo del hero */
+.los-pomo-compact {
+  background: linear-gradient(115deg, #14110d 0%, #0e0e12 60%, #12100c 100%);
+  border: 1px solid rgba(232, 139, 58, 0.28);
+  border-radius: 20px;
+  padding: 13px 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  box-shadow: var(--los-shadow);
+}
+
+.los-pomo-dial-compact {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.los-pomo-clock-compact {
+  position: absolute;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.los-pomo-mid {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.los-pomo-status-txt {
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.los-pomo-preset {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--los-hairline);
+  background: var(--los-surface-soft);
+  color: var(--los-ink-2);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.los-pomo-preset[data-active="true"] {
+  background: var(--los-amber);
+  border-color: var(--los-amber);
+  color: var(--los-amber-ink);
+}
+
+.los-pomo-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.los-import-lbl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Banner de atrasadas */
+.los-overdue-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-radius: 16px;
+  background: linear-gradient(95deg, rgba(248, 113, 113, 0.12), rgba(232, 139, 58, 0.08));
+  border: 1px solid var(--los-overdue-bd);
+  font-size: 12.5px;
+}
+
+.los-overdue-btn {
+  border-color: var(--los-overdue-bd) !important;
+  color: var(--los-overdue) !important;
+}
+
+/* Formulario desplegable limpio */
+.los-composer {
+  background: var(--los-surface);
+  border: 1px solid rgba(243, 195, 118, 0.32);
+  border-radius: 18px;
+  padding: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--los-shadow);
+}
+
+.los-composer-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+/* Filtros deslizables sin aplastar */
+.los-filter-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+
+.los-filter-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.los-chip-flt {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--los-hairline);
+  background: var(--los-surface);
+  color: var(--los-ink-2);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.los-chip-flt[data-active="true"] {
+  background: var(--los-amber-soft);
+  border-color: var(--los-amber);
+  color: var(--los-sand);
+}
+
+/* Pestañas rápidas de área automáticas en celular (ocultas en escritorio) */
+.los-area-tabs-mob {
+  display: none;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--los-surface);
+  border: 1px solid var(--los-hairline);
+}
+
+.los-area-tab-btn {
+  padding: 7px 6px;
+  border-radius: 10px;
+  border: none;
+  background: transparent;
+  color: var(--los-ink-2);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: center;
+}
+
+.los-area-tab-btn[data-active="true"] {
+  background: rgba(232, 139, 58, 0.22);
+  color: var(--los-sand);
+}
+
+/* Grid Laboral / Personal (2 columnas en escritorio, 1 columna ancha en celular) */
+.los-tasks-grid {
+  display: grid;
+  grid-template-columns: 1.3fr 0.95fr;
+  gap: 16px;
+  align-items: start;
+}
+
+/* Tarjeta de tarea ergonómica de 2 niveles (100% ancho útil para texto) */
+.los-task-card {
+  padding: 12px 13px;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.036);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.los-task-card.in-focus {
+  border-color: var(--los-amber);
+  background: linear-gradient(110deg, rgba(232, 139, 58, 0.16) 0%, rgba(255, 255, 255, 0.04) 70%);
+}
+
+.los-task-card.is-done {
+  opacity: 0.64;
+}
+
+.los-task-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  width: 100%;
+}
+
+.los-task-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.los-task-notes {
+  margin-top: 5px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.038);
+  border-left: 2px solid rgba(243, 195, 118, 0.48);
+  font-size: 12px;
+  color: var(--los-ink-2);
+  white-space: pre-line;
+  line-height: 1.42;
+  word-break: break-word;
+}
+
+.los-task-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-left: 33px;
+}
+
+.los-task-acts {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.los-btn-mini {
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--los-hairline);
+  background: transparent;
+  color: var(--los-ink-2);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.los-btn-mini:hover {
+  background: var(--los-surface-hover);
+  color: var(--los-ink);
+}
+
+.los-date-pill.overdue-tag {
+  background: var(--los-overdue-bg);
+  color: var(--los-overdue);
+  border: 1px solid var(--los-overdue-bd);
+}
+
+.los-date-pill.future-tag {
+  background: var(--los-future-bg);
+  color: var(--los-future);
+}
+
+/* Overrides de modo claro para Tareas v3.1 */
+[data-theme="light"] .los-t-hero,
+[data-theme="light"] .los-pomo-compact {
+  background: linear-gradient(135deg, #ffffff 0%, #fffaf4 100%);
+  border-color: #fed7aa;
+}
+[data-theme="light"] .los-kpi-chip {
+  background: #f8f8fa;
+  border-color: #e4e4ea;
+}
+[data-theme="light"] .los-kpi-chip.is-alert {
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+[data-theme="light"] .los-task-card {
+  background: #f8f8fa;
+  border-color: #e6e6ec;
+}
+[data-theme="light"] .los-task-notes {
+  background: #ffffff;
+  border-left-color: var(--los-amber);
+}
+[data-theme="light"] .los-overdue-banner {
+  background: #fef2f2;
+}
+[data-theme="light"] .los-pomo-dot {
+  background: rgba(180, 83, 9, 0.16);
+  border: 1px solid rgba(180, 83, 9, 0.24);
+}
+[data-theme="light"] .los-pomo-dot.filled {
+  background: var(--los-amber);
+  border-color: var(--los-amber);
+}
+
+/* Adaptación automática para celular (<= 780px): máximo ancho útil de lectura */
+@media (max-width: 780px) {
+  body[data-pillar-theme="tasks"] .main-area {
+    padding: 10px 8px 36px;
+  }
+  .los-t-hero {
+    padding: 14px;
+    border-radius: 18px;
+  }
+  .los-kpi-grid {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 7px;
+  }
+  .los-pomo-compact {
+    padding: 12px;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .los-pomo-subrow {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px !important;
+  }
+  .los-pomo-status-txt {
+    width: 100%;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .los-pomo-acts {
+    width: 100%;
+  }
+  .los-pomo-acts > button {
+    flex: 1;
+    text-align: center;
+    padding: 8px 8px;
+    font-size: 12px;
+  }
+  .los-tasks-bar .los-mode-switch {
+    width: 100%;
+  }
+  .los-tasks-bar .los-mode-tab {
+    flex: 1;
+    justify-content: center;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .los-tasks-cta-row {
+    width: 100%;
+  }
+  .los-tasks-cta-row > button,
+  .los-tasks-cta-row > label {
+    flex: 1;
+    text-align: center;
+  }
+  .los-composer-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .los-area-tabs-mob {
+    display: grid;
+  }
+  .los-tasks-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .los-tasks-grid .los-mob-hide {
+    display: none;
+  }
+  /* Sin doble padding grueso en celular */
+  .los-tasks-grid .los-box-laboral,
+  .los-tasks-grid .los-box-personal {
+    padding: 10px 8px;
+    border-radius: 16px;
+    gap: 8px;
+  }
+  .los-task-card {
+    padding: 11px;
+    gap: 8px;
+  }
+  .los-task-foot {
+    padding-left: 0;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  [data-theme="light"] .los-task-foot {
+    border-top-color: #e6e6ec;
+  }
+}
+
+
 
 
 
